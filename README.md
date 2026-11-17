@@ -89,6 +89,41 @@ Add to your `.mcp.json`:
 }
 ```
 
+## Running over HTTP (e.g. on a lab Raspberry Pi)
+
+By default the server speaks MCP over stdio and is started by the MCP client. It can also
+run as a long-lived service on the lab network, serving **streamable HTTP** at `/mcp`:
+
+```bash
+export PSU_IP=192.168.88.10
+export PSU_MCP_TOKEN="$(openssl rand -hex 32)"
+uv run psu-mcp --transport http --host 0.0.0.0 --port 8000
+```
+
+| Variable | Flag | Default | Description |
+|---|---|---|---|
+| `PSU_MCP_TRANSPORT` | `--transport` | `stdio` | `stdio` or `http` |
+| `PSU_MCP_HOST` | `--host` | `127.0.0.1` | Address to listen on |
+| `PSU_MCP_PORT` | `--port` | `8000` | Port to listen on |
+| `PSU_MCP_TOKEN` | — | (none) | Required bearer token for HTTP clients |
+| `PSU_MCP_ALLOW_NO_AUTH` | `--allow-no-auth` | off | Allow a non-loopback address without a token |
+
+**Authentication.** When `PSU_MCP_TOKEN` is set, every request must carry
+`Authorization: Bearer <token>`. The server **refuses to start** on a non-loopback address
+without a token, because anyone who can reach it could drive the power supply. Use
+`--allow-no-auth` only on a network you fully control. The token is not a substitute for
+TLS: put the server behind a reverse proxy with HTTPS if traffic crosses untrusted networks.
+
+Connect Claude Code to it:
+
+```bash
+claude mcp add --transport http psu http://labpi:8000/mcp \
+  --header "Authorization: Bearer $PSU_MCP_TOKEN"
+```
+
+Several clients can connect at once. PSU access is serialised, so commands from different
+sessions never interleave.
+
 ## Safety Layer
 
 All voltage and current changes are validated before being sent to the PSU:
@@ -196,7 +231,7 @@ uv run ruff format --check src/ tests/
 
 ```
 Claude / MCP client
-        |  MCP protocol (stdio)
+        |  MCP protocol (stdio, or streamable HTTP at /mcp)
 psu_mcp.server        <- tool definitions + safety checks
         |  Python function calls
 psu_mcp.psu           <- TCP socket, SCPI helpers, safety layer
@@ -207,4 +242,4 @@ Power Supply          <- 192.168.x.x
 ## Related Projects
 
 - [fluke-8840a-mcp](https://github.com/4pplet/fluke-8840a-mcp) — MCP server for Fluke 8840A/8842A multimeter
-- [rigol-mcp](https://github.com/4pplet/rigol-mcp) — MCP server for Rigol DS1000Z oscilloscopes
+- [rigol-mcp](https://github.com/erebusnz/rigol-mcp) — MCP server for Rigol DS1000Z and DHO oscilloscopes
