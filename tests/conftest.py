@@ -27,10 +27,8 @@ def _start_mock(monkeypatch, model: str):
     loop = asyncio.new_event_loop()
     server = loop.run_until_complete(mock_psu.run_mock_server("127.0.0.1", port, model))
 
-    def _serve():
-        loop.run_until_complete(server.serve_forever())
-
-    thread = threading.Thread(target=_serve, daemon=True)
+    # start_server() already accepts connections; the loop just has to run.
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
 
     for _ in range(50):
@@ -44,9 +42,18 @@ def _start_mock(monkeypatch, model: str):
     # Forget the model and set points from any previous test
     psu.reset_state()
 
+    async def _shutdown():
+        # Runs inside the mock's loop: asyncio objects are not thread-safe, so the
+        # server must be closed (and client handlers cancelled) from its own thread.
+        server.close()
+        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def _stop():
         psu.reset_state()
-        server.close()
+        asyncio.run_coroutine_threadsafe(_shutdown(), loop).result(timeout=2)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
         loop.close()
