@@ -67,6 +67,7 @@ PSU_IP=192.168.1.200
 | `PSU_MAX_CURRENT` | model max | Safety limit: max current (A), capped at the model's maximum |
 | `PSU_MAX_STEP_VOLTAGE` | `10` | Safety limit: max single-step voltage change (V) |
 | `PSU_MAX_STEP_CURRENT` | `3` | Safety limit: max single-step current change (A) |
+| `PSU_AUTO_OFF_MINUTES` | `30` | Switch all outputs off after this many minutes without MCP activity; `0` disables |
 
 ## Claude Desktop / Claude Code Setup
 
@@ -139,6 +140,10 @@ All voltage and current changes are validated before being sent to the PSU:
   on the front panel, by a preset or by `send_raw`
 - **`recall_preset` turns all outputs off first**, then reports the recalled set points and
   whether they are within the limits
+- **Auto-off**: if no tool is called for `PSU_AUTO_OFF_MINUTES` (default 30), all outputs are
+  switched off, once per idle period. This covers a session that dies or is forgotten with the
+  output on. Any tool call counts as activity; `status` shows the time left and when it last
+  fired. Set it to `0` for long unattended runs where the output must stay on
 - **`send_raw` bypasses safety**, so use it with caution. After a raw write, set points are
   re-read before the next step check
 
