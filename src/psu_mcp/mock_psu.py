@@ -1,44 +1,79 @@
 """Mock PSU TCP server for local testing without hardware.
 
-Run standalone:  python -m psu_mcp.mock_psu
-Simulates a 2-channel SCPI power supply (Siglent SPD1168X-like).
+Run standalone:  python -m psu_mcp.mock_psu [port] [model]
+Simulates a Siglent SPD1168X (1 channel) by default, or an SPD3303X (2 channels).
+``SYSTem:STATus?`` returns a hex bit field like the real supplies.
 """
 
 import asyncio
 import random
+import re
 import sys
 
-_state = {}
+_MODELS = {
+    "SPD1168X": {"channels": 1, "family": "SPD1000X"},
+    "SPD3303X": {"channels": 2, "family": "SPD3303X"},
+}
+
+_state: dict = {}
 
 
-def _reset_state() -> dict:
-    return {
-        "ch1_voltage": 0.0,
-        "ch1_current": 0.0,
-        "ch1_output": False,
-        "ch2_voltage": 0.0,
-        "ch2_current": 0.0,
-        "ch2_output": False,
+def _reset_state(model: str = "SPD1168X") -> dict:
+    info = _MODELS[model]
+    state: dict = {
+        "model": model,
+        "channels": info["channels"],
+        "family": info["family"],
         "active_channel": 1,
         "errors": [],
+        "presets": {},
     }
+    for ch in range(1, info["channels"] + 1):
+        state[f"ch{ch}_voltage"] = 0.0
+        state[f"ch{ch}_current"] = 0.0
+        state[f"ch{ch}_output"] = False
+    return state
+
+
+def _load_current(ch: int) -> float:
+    """Simulated load: draws up to 100 mA, so a limit below that puts the channel in CC."""
+    return min(_state.get(f"ch{ch}_current", 0.0), 0.1)
+
+
+def _is_cc(ch: int) -> bool:
+    return _state[f"ch{ch}_output"] and _state[f"ch{ch}_current"] <= 0.1
 
 
 def _measure_voltage(ch: int) -> float:
-    key = f"ch{ch}_voltage"
-    out_key = f"ch{ch}_output"
-    if not _state.get(out_key, False):
+    if not _state.get(f"ch{ch}_output", False):
         return 0.0
-    return _state.get(key, 0.0) + random.gauss(0, 0.001)
+    return _state.get(f"ch{ch}_voltage", 0.0) + random.gauss(0, 0.001)
 
 
 def _measure_current(ch: int) -> float:
-    out_key = f"ch{ch}_output"
-    if not _state.get(out_key, False):
+    if not _state.get(f"ch{ch}_output", False):
         return 0.0
-    # Simulate some load current (fraction of limit)
-    limit = _state.get(f"ch{ch}_current", 0.0)
-    return min(limit, 0.1) + random.gauss(0, 0.0001)
+    return _load_current(ch) + random.gauss(0, 0.0001)
+
+
+def _status_bits() -> int:
+    bits = 0
+    if _state["family"] == "SPD1000X":
+        bits |= _is_cc(1) << 0
+        bits |= _state["ch1_output"] << 4
+    else:  # SPD3303X
+        for ch in (1, 2):
+            bits |= _is_cc(ch) << (ch - 1)
+            bits |= _state[f"ch{ch}_output"] << (ch + 3)
+    return bits
+
+
+def _error(cmd: str) -> None:
+    _state["errors"].append(f'-100,"Command error: {cmd}"')
+
+
+def _valid_channel(ch: int) -> bool:
+    return 1 <= ch <= _state["channels"]
 
 
 def _handle_command(cmd: str) -> str | None:
@@ -46,86 +81,81 @@ def _handle_command(cmd: str) -> str | None:
     upper = cmd.upper()
 
     if upper == "*IDN?":
-        return "Siglent Technologies,SPD1168X,SPD00001,1.1.1.8"
+        return f"Siglent Technologies,{_state['model']},SPD00001,1.1.1.8"
 
     if upper == "*RST":
-        _state.update(_reset_state())
+        _state.update(_reset_state(_state["model"]))
         return None
 
-    if upper.startswith("*SAV") or upper.startswith("*RCL"):
+    m = re.fullmatch(r"\*(SAV|RCL)\s+(\d+)", upper)
+    if m:
+        slot = int(m.group(2))
+        keys = [k for k in _state if re.fullmatch(r"ch\d_(voltage|current)", k)]
+        if m.group(1) == "SAV":
+            _state["presets"][slot] = {k: _state[k] for k in keys}
+        elif slot in _state["presets"]:
+            _state.update(_state["presets"][slot])
         return None
 
-    if upper == "SYSTEM:VERSION?" or upper == "SYST:VERS?":
+    if upper in ("SYSTEM:VERSION?", "SYST:VERS?"):
         return "1999.0"
 
-    if upper == "SYSTEM:STATUS?" or upper == "SYST:STAT?":
-        ch1_out = "ON" if _state["ch1_output"] else "OFF"
-        ch2_out = "ON" if _state["ch2_output"] else "OFF"
-        return (
-            f"CH1:{_state['ch1_voltage']}V/{_state['ch1_current']}A/{ch1_out},"
-            f"CH2:{_state['ch2_voltage']}V/{_state['ch2_current']}A/{ch2_out}"
-        )
+    if upper in ("SYSTEM:STATUS?", "SYST:STAT?"):
+        return f"0x{_status_bits():04X}"
 
-    if upper == "SYSTEM:ERROR?" or upper == "SYST:ERR?":
+    if upper in ("SYSTEM:ERROR?", "SYST:ERR?"):
         if _state["errors"]:
             return _state["errors"].pop(0)
         return "+0,No error"
 
-    # Channel selection
-    if upper.startswith("INSTRUMENT ") or upper.startswith("INST "):
-        ch_str = upper.split()[-1]
-        ch = int(ch_str.replace("CH", ""))
-        _state["active_channel"] = ch
+    # Channel selection: INSTRUMENT CH1
+    m = re.fullmatch(r"INST(?:RUMENT)?\s+CH(\d)", upper)
+    if m:
+        ch = int(m.group(1))
+        if _valid_channel(ch):
+            _state["active_channel"] = ch
+        else:
+            _error(cmd)
         return None
 
-    if upper == "INSTRUMENT?" or upper == "INST?":
+    if upper in ("INSTRUMENT?", "INST?"):
         return f"CH{_state['active_channel']}"
 
     # Output control: OUTPUT CH1,ON / OUTPUT CH1,OFF
-    if upper.startswith("OUTPUT ") or upper.startswith("OUTP "):
-        parts = upper.split(None, 1)[1]  # "CH1,ON"
-        ch_str, state_str = parts.split(",")
-        ch = int(ch_str.strip().replace("CH", ""))
-        _state[f"ch{ch}_output"] = state_str.strip() == "ON"
+    m = re.fullmatch(r"OUTP(?:UT)?\s+CH(\d)\s*,\s*(ON|OFF)", upper)
+    if m:
+        ch = int(m.group(1))
+        if _valid_channel(ch):
+            _state[f"ch{ch}_output"] = m.group(2) == "ON"
+        else:
+            _error(cmd)
         return None
 
-    # Voltage set: CH1:VOLTAGE 5.0
-    for ch in (1, 2):
-        prefix_v = f"CH{ch}:VOLTAGE"
-        prefix_v_short = f"CH{ch}:VOLT"
-        if upper.startswith(prefix_v + " ") or upper.startswith(prefix_v_short + " "):
-            val = float(cmd.split()[-1])
-            _state[f"ch{ch}_voltage"] = val
+    # Set points: CH1:VOLTAGE 5.0 / CH1:VOLT? / CH1:CURRENT 1.0 / CH1:CURR?
+    m = re.fullmatch(r"CH(\d):(VOLT|CURR)(?:AGE|ENT)?(\?|\s+(\S+))", upper)
+    if m:
+        ch = int(m.group(1))
+        if not _valid_channel(ch):
+            _error(cmd)
             return None
-        if upper == prefix_v + "?" or upper == prefix_v_short + "?":
-            return f"{_state[f'ch{ch}_voltage']:.4f}"
+        key = f"ch{ch}_{'voltage' if m.group(2) == 'VOLT' else 'current'}"
+        if m.group(3) == "?":
+            return f"{_state[key]:.4f}"
+        _state[key] = float(m.group(4))
+        return None
 
-        prefix_i = f"CH{ch}:CURRENT"
-        prefix_i_short = f"CH{ch}:CURR"
-        if upper.startswith(prefix_i + " ") or upper.startswith(prefix_i_short + " "):
-            val = float(cmd.split()[-1])
-            _state[f"ch{ch}_current"] = val
-            return None
-        if upper == prefix_i + "?" or upper == prefix_i_short + "?":
-            return f"{_state[f'ch{ch}_current']:.4f}"
-
-    # Measurements
-    if upper == "MEASURE:VOLTAGE?" or upper == "MEAS:VOLT?":
-        ch = _state["active_channel"]
+    # Measurements (on the active channel)
+    ch = _state["active_channel"]
+    if upper in ("MEASURE:VOLTAGE?", "MEAS:VOLT?"):
         return f"{_measure_voltage(ch):.6f}"
 
-    if upper == "MEASURE:CURRENT?" or upper == "MEAS:CURR?":
-        ch = _state["active_channel"]
+    if upper in ("MEASURE:CURRENT?", "MEAS:CURR?"):
         return f"{_measure_current(ch):.6f}"
 
-    if upper == "MEASURE:POWER?" or upper == "MEAS:POW?":
-        ch = _state["active_channel"]
-        v = _measure_voltage(ch)
-        i = _measure_current(ch)
-        return f"{v * i:.6f}"
+    if upper in ("MEASURE:POWER?", "MEAS:POW?"):
+        return f"{_measure_voltage(ch) * _measure_current(ch):.6f}"
 
-    # Unknown
-    _state["errors"].append(f'-100,"Command error: {cmd}"')
+    _error(cmd)
     return None
 
 
@@ -152,16 +182,20 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         print(f"Mock PSU: client disconnected from {addr}")
 
 
-async def run_mock_server(host: str = "127.0.0.1", port: int = 5025) -> asyncio.Server:
-    _state.update(_reset_state())
+async def run_mock_server(
+    host: str = "127.0.0.1", port: int = 5025, model: str = "SPD1168X"
+) -> asyncio.Server:
+    _state.clear()
+    _state.update(_reset_state(model))
     srv = await asyncio.start_server(handle_client, host, port)
-    print(f"Mock PSU listening on {host}:{port}")
+    print(f"Mock {model} listening on {host}:{port}")
     return srv
 
 
 async def _main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 5025
-    srv = await run_mock_server(port=port)
+    model = sys.argv[2] if len(sys.argv) > 2 else "SPD1168X"
+    srv = await run_mock_server(port=port, model=model)
     async with srv:
         await srv.serve_forever()
 

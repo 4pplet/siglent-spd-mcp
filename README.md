@@ -1,19 +1,23 @@
 # psu-mcp
 
-MCP server for controlling **SCPI-compatible programmable power supplies** over LAN. Exposes the PSU as tools that Claude (or any MCP client) can call to set voltage/current, enable outputs, and take measurements — entirely through natural language.
+MCP server for controlling **Siglent SPD-series programmable power supplies** over LAN. Exposes the PSU as tools that Claude (or any MCP client) can call to set voltage/current, enable outputs, and take measurements — entirely through natural language.
 
 Includes a **safety layer** that prevents accidental overvoltage or overcurrent.
 
 ## Supported Hardware
 
-Tested with **Siglent SPD1168X**. Should work with most SCPI power supplies that use the standard command set:
+Written for the **Siglent SPD1168X**. The model is detected from `*IDN?`, which sets the
+number of channels and the hardware maximums used by the safety layer:
 
-| Vendor | Models | Notes |
-|--------|--------|-------|
-| Siglent | SPD1168X, SPD3303X/XE | Tested |
-| Rigol | DP800 series | Standard SCPI, should work |
-| Keysight | E36xx series | Standard SCPI, should work |
-| Rohde & Schwarz | HMP series | Standard SCPI, should work |
+| Model | Channels | Max | Notes |
+|-------|----------|-----|-------|
+| Siglent SPD1168X | 1 | 16 V / 8 A | Primary target |
+| Siglent SPD1305X | 1 | 30 V / 5 A | Same command set, untested |
+| Siglent SPD3303X / X-E | 2 (CH1, CH2) | 32 V / 3.2 A | Same command set, untested |
+
+The server uses Siglent's command syntax (`CH1:VOLTage`, `OUTPut CH1,ON`, `INSTrument CH1`).
+Other vendors (Rigol DP800, Keysight E36xx, R&S HMP) use different commands and are not
+supported as-is. Unknown models get a generic 2-channel, 32 V / 5 A profile.
 
 The PSU must be connected to your **local network via Ethernet**. SCPI over TCP port 5025.
 
@@ -59,8 +63,8 @@ PSU_IP=192.168.1.200
 |---|---|---|
 | `PSU_IP` | (required) | PSU IP address or hostname |
 | `PSU_PORT` | `5025` | SCPI TCP port |
-| `PSU_MAX_VOLTAGE` | `32` | Safety limit: max voltage (V) |
-| `PSU_MAX_CURRENT` | `5` | Safety limit: max current (A) |
+| `PSU_MAX_VOLTAGE` | model max | Safety limit: max voltage (V), capped at the model's maximum |
+| `PSU_MAX_CURRENT` | model max | Safety limit: max current (A), capped at the model's maximum |
 | `PSU_MAX_STEP_VOLTAGE` | `10` | Safety limit: max single-step voltage change (V) |
 | `PSU_MAX_STEP_CURRENT` | `3` | Safety limit: max single-step current change (A) |
 
@@ -77,8 +81,8 @@ Add to your `.mcp.json`:
       "cwd": "/path/to/psu-mcp",
       "env": {
         "PSU_IP": "192.168.1.200",
-        "PSU_MAX_VOLTAGE": "30",
-        "PSU_MAX_CURRENT": "3"
+        "PSU_MAX_VOLTAGE": "12",
+        "PSU_MAX_CURRENT": "2"
       }
     }
   }
@@ -89,12 +93,28 @@ Add to your `.mcp.json`:
 
 All voltage and current changes are validated before being sent to the PSU:
 
-- **Absolute limits**: voltage and current cannot exceed `PSU_MAX_VOLTAGE` / `PSU_MAX_CURRENT`
-- **Step limits**: single-step changes cannot exceed `PSU_MAX_STEP_VOLTAGE` / `PSU_MAX_STEP_CURRENT`
+- **Absolute limits**: voltage and current cannot exceed `PSU_MAX_VOLTAGE` / `PSU_MAX_CURRENT`,
+  which are never higher than the detected model's maximum
+- **Step limits**: single-step changes cannot exceed `PSU_MAX_STEP_VOLTAGE` / `PSU_MAX_STEP_CURRENT`.
+  The first change after startup is checked against the PSU's actual set point
 - **Negative values**: rejected
-- **`send_raw` bypasses safety** — use with caution
+- **Channels**: channels the model doesn't have are rejected (the SPD1168X only has CH1)
+- **`output_on` re-checks the set points**: it reads the set voltage/current back from the PSU
+  and refuses to enable the output if they exceed the limits, since they may have been changed
+  on the front panel, by a preset or by `send_raw`
+- **`recall_preset` turns all outputs off first**, then reports the recalled set points and
+  whether they are within the limits
+- **`send_raw` bypasses safety**, so use it with caution. After a raw write, set points are
+  re-read before the next step check
 
-Configure limits via environment variables to match your setup. For example, if you're powering a 3.3V MCU, set `PSU_MAX_VOLTAGE=5` to prevent Claude from accidentally applying 30V.
+Configure limits via environment variables to match your setup. For example, if you're powering a 3.3V MCU, set `PSU_MAX_VOLTAGE=5` to prevent Claude from accidentally applying 16V.
+
+## Status decoding
+
+`SYSTem:STATus?` returns a hex bit field. It's decoded into output on/off and CV/CC mode per
+channel (plus 2-/4-wire sense on the SPD1000X series), following the bit layout in Siglent's
+programming guides. **The bit layout has not been verified on hardware yet**; the raw value is
+always included.
 
 ## Tools
 
@@ -103,14 +123,14 @@ Configure limits via environment variables to match your setup. For example, if 
 | Tool | Description |
 |---|---|
 | `idn` | Identify the PSU (make, model, serial, firmware) |
-| `status` | System status + current safety limits |
+| `status` | Model, channel count, decoded status (output, CV/CC) + active safety limits |
 
 ### Measurement
 
 | Tool | Description |
 |---|---|
-| `measure` | Measure actual voltage, current, and power on a channel |
-| `get_channel` | Complete channel state (set + measured values) |
+| `measure` | Measure actual voltage, current, and power, plus output state and CV/CC mode |
+| `get_channel` | Complete channel state (set + measured values, output, mode) |
 
 ### Output Control
 
@@ -118,15 +138,15 @@ Configure limits via environment variables to match your setup. For example, if 
 |---|---|
 | `set_voltage` | Set channel voltage (safety-checked) |
 | `set_current` | Set channel current limit (safety-checked) |
-| `output_on` | Enable channel output + return measurements |
+| `output_on` | Enable channel output if the set points are within limits + return measurements |
 | `output_off` | Disable channel output |
 
 ### Presets
 
 | Tool | Description |
 |---|---|
-| `save_preset` | Save current settings to memory slot |
-| `recall_preset` | Recall settings from memory slot |
+| `save_preset` | Save current settings to memory slot (1–5) |
+| `recall_preset` | Turn outputs off, recall a memory slot (1–5), report set points vs. limits |
 
 ### Utility
 
@@ -149,7 +169,7 @@ Configure limits via environment variables to match your setup. For example, if 
 **Testing components:**
 > "I'm testing an LED. Set channel 1 to 2V at 20mA and turn it on. What's the actual current draw?"
 
-**Dual-channel setup:**
+**Dual-channel setup (SPD3303X):**
 > "Set channel 1 to 5V/1A for the logic and channel 2 to 12V/2A for the motor driver."
 
 ## Local Testing Without Hardware

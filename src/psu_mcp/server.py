@@ -1,4 +1,4 @@
-"""PSU MCP server — SCPI power supply control for Claude."""
+"""PSU MCP server — Siglent SPD power supply control for Claude."""
 
 import asyncio
 import json
@@ -8,24 +8,8 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from psu_mcp.psu import (
-    SafetyError,
-    check_error,
-    get_channel,
-    get_channel_state,
-    get_max_current,
-    get_max_voltage,
-    idn,
-    invalidate_connection,
-    measure_all,
-    recall,
-    save,
-    send_raw,
-    set_current,
-    set_output,
-    set_voltage,
-    system_status,
-)
+from psu_mcp import psu
+from psu_mcp.psu import PSUError, SafetyError
 
 server = Server("psu-mcp")
 
@@ -44,10 +28,40 @@ async def _call(fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)
         except (ConnectionError, OSError, TimeoutError):
-            invalidate_connection()
+            psu.invalidate_connection()
             return fn(*args, **kwargs)
         finally:
             _last_call_time = time.monotonic()
+
+
+_CHANNEL = {
+    "channel": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2,
+        "default": 1,
+        "description": (
+            "Channel number (default 1). Single-channel models like the SPD1168X only have 1."
+        ),
+    }
+}
+_NO_ARGS = {"type": "object", "properties": {}, "required": []}
+
+
+def _schema(extra: dict | None = None, required: list[str] | None = None) -> dict:
+    return {
+        "type": "object",
+        "properties": {**_CHANNEL, **(extra or {})},
+        "required": required or [],
+    }
+
+
+def _text(text: str) -> list[types.ContentBlock]:
+    return [types.TextContent(type="text", text=text)]
+
+
+def _json(data) -> list[types.ContentBlock]:
+    return _text(json.dumps(data, indent=2))
 
 
 @server.list_tools()
@@ -57,130 +71,69 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="idn",
             description="Identify the power supply. Returns make, model, serial, firmware.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema=_NO_ARGS,
         ),
         types.Tool(
             name="status",
             description=(
-                "Get power supply system status and current safety limits. "
-                "Call this first to understand what's connected."
+                "Get the model, number of channels, active safety limits, and decoded status "
+                "(output on/off and CV/CC mode per channel). Call this first."
             ),
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema=_NO_ARGS,
         ),
         # --- Measurement ---
         types.Tool(
             name="measure",
             description=(
-                "Measure actual voltage, current, and power on a channel. "
-                "Returns the real output values (not the set values)."
+                "Measure actual voltage, current, and power on a channel, plus output state "
+                "and CV/CC mode. Returns the real output values (not the set values)."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number (1 or 2)",
-                    },
-                },
-                "required": ["channel"],
-            },
+            inputSchema=_schema(),
         ),
         types.Tool(
             name="get_channel",
             description=(
-                "Get complete channel state: set voltage/current + measured voltage/current/power."
+                "Get complete channel state: set voltage/current, measured voltage/current/power, "
+                "output state and CV/CC mode."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number (1 or 2)",
-                    },
-                },
-                "required": ["channel"],
-            },
+            inputSchema=_schema(),
         ),
         # --- Output Control ---
         types.Tool(
             name="set_voltage",
             description=(
-                "Set channel output voltage. "
-                "Safety-checked: must be within PSU_MAX_VOLTAGE "
-                "and PSU_MAX_STEP_VOLTAGE limits."
+                "Set channel output voltage. Safety-checked against PSU_MAX_VOLTAGE (capped at "
+                "the model's maximum) and PSU_MAX_STEP_VOLTAGE."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number",
-                    },
-                    "voltage": {
-                        "type": "number",
-                        "description": "Voltage in volts",
-                    },
-                },
-                "required": ["channel", "voltage"],
-            },
+            inputSchema=_schema(
+                {"voltage": {"type": "number", "description": "Voltage in volts"}},
+                ["voltage"],
+            ),
         ),
         types.Tool(
             name="set_current",
             description=(
-                "Set channel current limit. "
-                "Safety-checked: must be within PSU_MAX_CURRENT "
-                "and PSU_MAX_STEP_CURRENT limits."
+                "Set channel current limit. Safety-checked against PSU_MAX_CURRENT (capped at "
+                "the model's maximum) and PSU_MAX_STEP_CURRENT."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number",
-                    },
-                    "current": {
-                        "type": "number",
-                        "description": "Current limit in amps",
-                    },
-                },
-                "required": ["channel", "current"],
-            },
+            inputSchema=_schema(
+                {"current": {"type": "number", "description": "Current limit in amps"}},
+                ["current"],
+            ),
         ),
         types.Tool(
             name="output_on",
             description=(
-                "Enable channel output. The set voltage/current will appear on the terminals."
+                "Enable channel output. First reads the set voltage/current back from the PSU "
+                "and refuses if they exceed the safety limits (they may have been changed on "
+                "the front panel or by a preset)."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number",
-                    },
-                },
-                "required": ["channel"],
-            },
+            inputSchema=_schema(),
         ),
         types.Tool(
             name="output_off",
             description="Disable channel output. Terminals go to 0V.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "channel": {
-                        "type": "integer",
-                        "enum": [1, 2],
-                        "description": "Channel number",
-                    },
-                },
-                "required": ["channel"],
-            },
+            inputSchema=_schema(),
         ),
         # --- Save/Recall ---
         types.Tool(
@@ -189,24 +142,22 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "slot": {
-                        "type": "integer",
-                        "description": "Memory slot number",
-                    },
+                    "slot": {"type": "integer", "minimum": 1, "maximum": 5},
                 },
                 "required": ["slot"],
             },
         ),
         types.Tool(
             name="recall_preset",
-            description="Recall settings from a memory slot (1-5).",
+            description=(
+                "Recall settings from a memory slot (1-5). Turns all outputs OFF first, then "
+                "reports the recalled set points and whether they are within the safety "
+                "limits. Use output_on afterwards to enable."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "slot": {
-                        "type": "integer",
-                        "description": "Memory slot number",
-                    },
+                    "slot": {"type": "integer", "minimum": 1, "maximum": 5},
                 },
                 "required": ["slot"],
             },
@@ -222,10 +173,7 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "SCPI command",
-                    },
+                    "command": {"type": "string", "description": "SCPI command"},
                 },
                 "required": ["command"],
             },
@@ -233,103 +181,94 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="check_error",
             description="Query the SCPI error queue.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
+            inputSchema=_NO_ARGS,
         ),
     ]
 
 
+def _status_info() -> dict:
+    model = psu.get_model()
+    return {
+        "model": model.name,
+        "channels": model.channels,
+        "status": psu.status(),
+        "active_channel": psu.get_channel(),
+        "safety_limits": {
+            "max_voltage": psu.get_max_voltage(),
+            "max_current": psu.get_max_current(),
+            "max_step_voltage": psu.get_max_step_voltage(),
+            "max_step_current": psu.get_max_step_current(),
+            "model_max_voltage": model.max_voltage,
+            "model_max_current": model.max_current,
+        },
+    }
+
+
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+    return await _dispatch_safe(name, arguments)
+
+
+async def _dispatch_safe(name: str, arguments: dict) -> list[types.ContentBlock]:
+    """Run a tool, turning safety and PSU errors into text the model can read."""
+    try:
+        return await _dispatch(name, arguments)
+    except SafetyError as e:
+        return _text(f"SAFETY BLOCK: {e}")
+    except PSUError as e:
+        return _text(f"ERROR: {e}")
+
+
+async def _dispatch(name: str, arguments: dict) -> list[types.ContentBlock]:
+    ch = int(arguments.get("channel", 1))
 
     # --- Info ---
     if name == "idn":
-        return [types.TextContent(type="text", text=await _call(idn))]
+        return _text(await _call(psu.idn))
 
     if name == "status":
-        sys_status = await _call(system_status)
-        ch = await _call(get_channel)
-        info = {
-            "system_status": sys_status,
-            "active_channel": ch,
-            "safety_limits": {
-                "max_voltage": get_max_voltage(),
-                "max_current": get_max_current(),
-            },
-        }
-        return [types.TextContent(type="text", text=json.dumps(info, indent=2))]
+        return _json(await _call(_status_info))
 
     # --- Measurement ---
     if name == "measure":
-        data = await _call(measure_all, arguments["channel"])
-        return [types.TextContent(type="text", text=json.dumps(data, indent=2))]
+        return _json(await _call(psu.measure_all, ch))
 
     if name == "get_channel":
-        data = await _call(get_channel_state, arguments["channel"])
-        return [types.TextContent(type="text", text=json.dumps(data, indent=2))]
+        return _json(await _call(psu.get_channel_state, ch))
 
     # --- Output Control ---
     if name == "set_voltage":
-        try:
-            await _call(set_voltage, arguments["channel"], arguments["voltage"])
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"CH{arguments['channel']} voltage set to {arguments['voltage']}V",
-                )
-            ]
-        except SafetyError as e:
-            return [types.TextContent(type="text", text=f"SAFETY BLOCK: {e}")]
+        await _call(psu.set_voltage, ch, arguments["voltage"])
+        return _text(f"CH{ch} voltage set to {arguments['voltage']}V")
 
     if name == "set_current":
-        try:
-            await _call(set_current, arguments["channel"], arguments["current"])
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"CH{arguments['channel']} current limit set to {arguments['current']}A",
-                )
-            ]
-        except SafetyError as e:
-            return [types.TextContent(type="text", text=f"SAFETY BLOCK: {e}")]
+        await _call(psu.set_current, ch, arguments["current"])
+        return _text(f"CH{ch} current limit set to {arguments['current']}A")
 
     if name == "output_on":
-        await _call(set_output, arguments["channel"], True)
-        data = await _call(measure_all, arguments["channel"])
-        return [
-            types.TextContent(
-                type="text",
-                text=f"CH{arguments['channel']} output ON\n{json.dumps(data, indent=2)}",
-            )
-        ]
+        await _call(psu.output_on, ch)
+        data = await _call(psu.measure_all, ch)
+        return _text(f"CH{ch} output ON\n{json.dumps(data, indent=2)}")
 
     if name == "output_off":
-        await _call(set_output, arguments["channel"], False)
-        return [
-            types.TextContent(
-                type="text",
-                text=f"CH{arguments['channel']} output OFF",
-            )
-        ]
+        await _call(psu.set_output, ch, False)
+        return _text(f"CH{ch} output OFF")
 
     # --- Save/Recall ---
     if name == "save_preset":
-        await _call(save, arguments["slot"])
-        return [types.TextContent(type="text", text=f"Settings saved to slot {arguments['slot']}")]
+        await _call(psu.save, arguments["slot"])
+        return _text(f"Settings saved to slot {arguments['slot']}")
 
     if name == "recall_preset":
-        await _call(recall, arguments["slot"])
-        return [
-            types.TextContent(type="text", text=f"Settings recalled from slot {arguments['slot']}")
-        ]
+        return _json(await _call(psu.recall, arguments["slot"]))
 
     # --- Utility ---
     if name == "send_raw":
-        response = await _call(send_raw, arguments["command"])
-        return [types.TextContent(type="text", text=response or "(no response)")]
+        response = await _call(psu.send_raw, arguments["command"])
+        return _text(response or "(no response)")
 
     if name == "check_error":
-        err = await _call(check_error)
-        return [types.TextContent(type="text", text=err)]
+        return _text(await _call(psu.check_error))
 
     raise ValueError(f"Unknown tool: {name}")
 
