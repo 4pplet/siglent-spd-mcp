@@ -126,7 +126,13 @@ class TestExposureGuard:
 
 class TestArgs:
     def test_defaults(self, monkeypatch):
-        for var in ("PSU_MCP_TRANSPORT", "PSU_MCP_HOST", "PSU_MCP_PORT", "PSU_MCP_ALLOW_NO_AUTH"):
+        for var in (
+            "PSU_MCP_TRANSPORT",
+            "PSU_MCP_HOST",
+            "PSU_MCP_PORT",
+            "PSU_MCP_ALLOW_NO_AUTH",
+            "PSU_MCP_ALLOWED_HOSTS",
+        ):
             monkeypatch.delenv(var, raising=False)
         args = server._parse_args([])
         assert (args.transport, args.host, args.port, args.allow_no_auth) == (
@@ -147,3 +153,47 @@ class TestArgs:
         monkeypatch.setenv("PSU_MCP_TRANSPORT", "http")
         args = server._parse_args(["--transport", "stdio"])
         assert args.transport == "stdio"
+
+
+ACCEPT = "application/json, text/event-stream"
+
+
+def test_no_token_refuses_foreign_host(http_server_no_token):
+    # DNS rebinding: a page on attacker.example resolving to 127.0.0.1 sends its own Host.
+    response = httpx.post(
+        http_server_no_token, json={}, headers={"Host": "attacker.example:8000", "Accept": ACCEPT}
+    )
+    assert response.status_code == 421
+
+
+def test_no_token_refuses_foreign_origin(http_server_no_token):
+    response = httpx.post(
+        http_server_no_token,
+        json={},
+        headers={"Origin": "http://attacker.example", "Accept": ACCEPT},
+    )
+    assert response.status_code == 403
+
+
+def test_token_accepts_proxy_host(http_server):
+    # Behind a reverse proxy the Host is the proxy's name; the token is the check.
+    response = httpx.post(
+        http_server,
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Host": "labpi.lan", "Authorization": f"Bearer {TOKEN}", "Accept": ACCEPT},
+    )
+    assert response.status_code not in (401, 403, 421)
+
+
+class TestRebindingSettings:
+    def test_loopback_and_bind_host(self):
+        s = server.dns_rebinding_settings("192.168.1.5")
+        assert {"127.0.0.1:*", "localhost:*", "[::1]:*", "192.168.1.5:*"} == set(s.allowed_hosts)
+        assert "http://localhost:*" in s.allowed_origins
+
+    def test_wildcard_bind_adds_nothing(self):
+        assert "0.0.0.0:*" not in server.dns_rebinding_settings("0.0.0.0").allowed_hosts
+
+    def test_extra_hosts(self):
+        s = server.dns_rebinding_settings("0.0.0.0", ["bench-pi.lan", "fe80::1"])
+        assert {"bench-pi.lan:*", "[fe80::1]:*"} <= set(s.allowed_hosts)

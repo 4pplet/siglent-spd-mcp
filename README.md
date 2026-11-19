@@ -107,12 +107,19 @@ uv run psu-mcp --transport http --host 0.0.0.0 --port 8000
 | `PSU_MCP_PORT` | `--port` | `8000` | Port to listen on |
 | `PSU_MCP_TOKEN` | — | (none) | Required bearer token for HTTP clients |
 | `PSU_MCP_ALLOW_NO_AUTH` | `--allow-no-auth` | off | Allow a non-loopback address without a token |
+| `PSU_MCP_ALLOWED_HOSTS` | `--allowed-hosts` | (none) | Without a token: extra host names clients may use in the URL, comma-separated |
 
 **Authentication.** When `PSU_MCP_TOKEN` is set, every request must carry
 `Authorization: Bearer <token>`. The server **refuses to start** on a non-loopback address
 without a token, because anyone who can reach it could drive the power supply. Use
 `--allow-no-auth` only on a network you fully control. The token is not a substitute for
 TLS: put the server behind a reverse proxy with HTTPS if traffic crosses untrusted networks.
+
+Without a token, the server only accepts requests addressed to `localhost`, `127.0.0.1`,
+`[::1]`, the `--host` address and any `--allowed-hosts` names, and refuses browser requests
+from other origins. This stops a web page on the same machine from reaching the power supply
+through DNS rebinding. With a token the check is off (the page can't know the token, and a
+reverse proxy in front may pass its own host name).
 
 Connect Claude Code to it:
 
