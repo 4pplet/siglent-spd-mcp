@@ -3,8 +3,10 @@
 import argparse
 import asyncio
 import contextlib
+import datetime
 import hmac
 import json
+import logging
 import os
 import sys
 import time
@@ -141,7 +143,8 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Enable channel output. First reads the set voltage/current back from the PSU "
                 "and refuses if they exceed the safety limits (they may have been changed on "
-                "the front panel or by a preset)."
+                "the front panel or by a preset). Outputs switch off automatically after "
+                "PSU_AUTO_OFF_MINUTES without any tool calls (see status)."
             ),
             inputSchema=_schema(),
         ),
@@ -201,6 +204,106 @@ async def list_tools() -> list[types.Tool]:
     ]
 
 
+# --- Auto-off watchdog ---
+
+log = logging.getLogger("psu_mcp")
+
+DEFAULT_AUTO_OFF_MINUTES = 30.0
+
+
+def _auto_off_seconds_from_env() -> float:
+    raw = os.environ.get("PSU_AUTO_OFF_MINUTES", str(DEFAULT_AUTO_OFF_MINUTES))
+    try:
+        minutes = float(raw)
+    except ValueError:
+        raise SystemExit(f"PSU_AUTO_OFF_MINUTES must be a number, got {raw!r}") from None
+    return max(minutes, 0.0) * 60
+
+
+class AutoOff:
+    """Switch all outputs off after a period without MCP activity.
+
+    Protects against a session that dies, or is forgotten, with the output on. Any tool
+    call counts as activity. It fires once per idle period; new activity re-arms it.
+    """
+
+    def __init__(self, timeout_s: float):
+        self.timeout_s = timeout_s
+        self.last_activity = time.monotonic()
+        self.tripped = False
+        self.last_fired: str | None = None  # ISO timestamp, survives re-arming
+
+    @property
+    def enabled(self) -> bool:
+        return self.timeout_s > 0
+
+    def touch(self) -> None:
+        self.last_activity = time.monotonic()
+        self.tripped = False
+
+    def seconds_left(self) -> float | None:
+        if not self.enabled or self.tripped:
+            return None
+        return max(0.0, self.timeout_s - (time.monotonic() - self.last_activity))
+
+    def info(self) -> dict:
+        left = self.seconds_left()
+        return {
+            "enabled": self.enabled,
+            "timeout_minutes": round(self.timeout_s / 60, 2),
+            "seconds_until_off": None if left is None else round(left),
+            "tripped": self.tripped,
+            "last_fired": self.last_fired,
+        }
+
+    async def check(self) -> bool:
+        """Switch outputs off if the idle timeout has passed. Returns True if it fired."""
+        if self.seconds_left() != 0.0:
+            return False
+        channels = await _call(psu.all_outputs_off)
+        self.tripped = True
+        self.last_fired = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        log.warning(
+            "Auto-off: no MCP activity for %g min, switched output(s) %s off",
+            round(self.timeout_s / 60, 2),
+            channels,
+        )
+        return True
+
+    async def run(self) -> None:
+        """Background loop. Errors (e.g. PSU unreachable) are logged and retried."""
+        if not self.enabled:
+            return
+        interval = min(5.0, max(self.timeout_s / 4, 0.05))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.check()
+            except Exception as e:  # keep the watchdog alive whatever happens
+                log.error("Auto-off check failed, will retry: %s", e)
+
+
+auto_off = AutoOff(DEFAULT_AUTO_OFF_MINUTES * 60)
+
+
+def configure_auto_off() -> AutoOff:
+    """Create the watchdog from PSU_AUTO_OFF_MINUTES."""
+    global auto_off
+    auto_off = AutoOff(_auto_off_seconds_from_env())
+    return auto_off
+
+
+@contextlib.asynccontextmanager
+async def _auto_off_running():
+    task = asyncio.create_task(auto_off.run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 def _status_info() -> dict:
     model = psu.get_model()
     return {
@@ -216,6 +319,7 @@ def _status_info() -> dict:
             "model_max_voltage": model.max_voltage,
             "model_max_current": model.max_current,
         },
+        "auto_off": auto_off.info(),
     }
 
 
@@ -226,6 +330,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
 
 async def _dispatch_safe(name: str, arguments: dict) -> list[types.ContentBlock]:
     """Run a tool, turning safety and PSU errors into text the model can read."""
+    auto_off.touch()
     try:
         return await _dispatch(name, arguments)
     except SafetyError as e:
@@ -329,7 +434,7 @@ def dns_rebinding_settings(bind_host: str, extra_hosts=()):
 
 
 async def _run_stdio() -> None:
-    async with stdio_server() as (read_stream, write_stream):
+    async with _auto_off_running(), stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
@@ -391,7 +496,7 @@ def build_http_app(token: str | None = None, bind_host: str = "127.0.0.1", extra
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        async with session_manager.run():
+        async with session_manager.run(), _auto_off_running():
             yield
 
     return Starlette(routes=[Route("/mcp", endpoint=_ASGIEndpoint(handler))], lifespan=lifespan)
@@ -434,6 +539,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
+    # stderr only: in stdio mode, stdout carries the MCP protocol.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    configure_auto_off()
     if args.transport == "stdio":
         asyncio.run(_run_stdio())
         return

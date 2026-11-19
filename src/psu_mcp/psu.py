@@ -350,6 +350,14 @@ def set_output(channel: int, state: bool) -> None:
     send(f"OUTPut CH{channel},{'ON' if state else 'OFF'}")
 
 
+def all_outputs_off() -> list[int]:
+    """Switch every channel's output off. Returns the channels switched."""
+    channels = list(range(1, get_model().channels + 1))
+    for ch in channels:
+        set_output(ch, False)
+    return channels
+
+
 def output_on(channel: int) -> dict:
     """Enable the output, but only if the PSU's current set points are within limits.
 
