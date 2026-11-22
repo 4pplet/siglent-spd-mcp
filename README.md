@@ -67,7 +67,10 @@ PSU_IP=192.168.1.200
 | `PSU_MAX_CURRENT` | model max | Safety limit: max current (A), capped at the model's maximum |
 | `PSU_MAX_STEP_VOLTAGE` | `10` | Safety limit: max single-step voltage change (V) |
 | `PSU_MAX_STEP_CURRENT` | `3` | Safety limit: max single-step current change (A) |
-| `PSU_AUTO_OFF_MINUTES` | `30` | Switch all outputs off after this many minutes without MCP activity; `0` disables |
+| `PSU_AUTO_OFF_MINUTES` | `30` | Maximum duration of a powered MCP run in minutes. `0` disables the watchdog. |
+| `PSU_BOARD_PROFILE` | (unset) | Path to a YAML board profile with a `board` name and one section per power input |
+| `PSU_BOARD_INPUT` | (unset) | Required with `PSU_BOARD_PROFILE`. Selects the exact input section, such as `psu` or `psu_bench_header`. |
+| `PSU_ENABLE_SEND_RAW` | off | Set to `1` to enable arbitrary SCPI for operator diagnostics only |
 
 ## Claude Desktop / Claude Code Setup
 
@@ -136,27 +139,25 @@ sessions never interleave.
 
 ## Safety Layer
 
-All voltage and current changes are validated before being sent to the PSU:
+The server validates voltage and current against the lowest of the instrument rating,
+`PSU_MAX_VOLTAGE` / `PSU_MAX_CURRENT`, and the selected board input's limits. Configure
+`PSU_BOARD_PROFILE` and `PSU_BOARD_INPUT` in the server environment. For example, a board
+profile might contain `board: controller` and a `psu` mapping with `max_voltage: 3.6` and
+`max_current: 0.3`. Select `PSU_BOARD_INPUT=psu` for that connection. Restart the server
+when changing boards or power inputs. `status` shows the selected input and effective limits.
 
-- **Absolute limits**: voltage and current cannot exceed `PSU_MAX_VOLTAGE` / `PSU_MAX_CURRENT`,
-  which are never higher than the detected model's maximum
-- **Step limits**: single-step changes cannot exceed `PSU_MAX_STEP_VOLTAGE` / `PSU_MAX_STEP_CURRENT`.
-  The first change after startup is checked against the PSU's actual set point
-- **Negative values**: rejected
-- **Channels**: channels the model doesn't have are rejected (the SPD1168X only has CH1)
-- **`output_on` re-checks the set points**: it reads the set voltage/current back from the PSU
-  and refuses to enable the output if they exceed the limits, since they may have been changed
-  on the front panel, by a preset or by `send_raw`
-- **`recall_preset` turns all outputs off first**, then reports the recalled set points and
-  whether they are within the limits
-- **Auto-off**: if no tool is called for `PSU_AUTO_OFF_MINUTES` (default 30), all outputs are
-  switched off, once per idle period. This covers a session that dies or is forgotten with the
-  output on. Any tool call counts as activity; `status` shows the time left and when it last
-  fired. Set it to `0` for long unattended runs where the output must stay on
-- **`send_raw` bypasses safety**, so use it with caution. After a raw write, set points are
-  re-read before the next step check
+- Setters use the actual instrument setpoint for each step check, reject nonfinite values,
+  and read back the result. `output_on` checks both setpoints before issuing the command.
+- `output_off` confirms the instrument reports OFF before returning success. `recall_preset`
+  confirms all outputs are off before and after recall and reports the recalled setpoints.
+- The first `output_on` in a run starts a fixed deadline shared by all channels. Pass
+  `duration_seconds` for a shorter run. Read-only calls, repeated enables and other tool
+  calls leave the deadline in place. The watchdog retries until the instrument confirms
+  the outputs are off. At process startup it also confirms a shutdown before allowing a new
+  run, so a restart cannot grant extra time to an earlier run.
+- This watchdog runs on the host and needs a working connection to shut down the instrument.
+- `send_raw` is disabled by default. Enabling it gives the client unrestricted SCPI access.
 
-Configure limits via environment variables to match your setup. For example, if you're powering a 3.3V MCU, set `PSU_MAX_VOLTAGE=5` to prevent Claude from accidentally applying 16V.
 
 ## Status decoding
 
@@ -187,8 +188,8 @@ always included.
 |---|---|
 | `set_voltage` | Set channel voltage (safety-checked) |
 | `set_current` | Set channel current limit (safety-checked) |
-| `output_on` | Enable channel output if the set points are within limits + return measurements |
-| `output_off` | Disable channel output |
+| `output_on` | Check live setpoints, start the run deadline and confirm output status |
+| `output_off` | Disable channel output and confirm instrument status |
 
 ### Presets
 
@@ -201,7 +202,7 @@ always included.
 
 | Tool | Description |
 |---|---|
-| `send_raw` | Send any SCPI command (bypasses safety) |
+| `send_raw` | Send arbitrary SCPI when explicitly enabled |
 | `check_error` | Query the SCPI error queue |
 
 ## Example Prompts

@@ -6,10 +6,13 @@ supplies (Rigol DP800, Keysight E36xx, ...) are not supported as-is.
 """
 
 import contextlib
+import math
 import os
 import socket
 import time
 from dataclasses import dataclass
+
+from psu_mcp.profile import get_board_input
 
 # Module-level cached connection
 _sock: socket.socket | None = None
@@ -19,11 +22,6 @@ DEFAULT_MAX_VOLTAGE = 32.0
 DEFAULT_MAX_CURRENT = 5.0
 DEFAULT_MAX_STEP_VOLTAGE = 10.0  # Max single-step change
 DEFAULT_MAX_STEP_CURRENT = 3.0
-
-# Track last-known set points for step-change safety. Seeded from the PSU on
-# first use so the step check also covers the first change after startup.
-_last_voltage: dict[int, float] = {}
-_last_current: dict[int, float] = {}
 
 
 # --- Errors ---
@@ -79,12 +77,10 @@ def get_model() -> ModelInfo:
 
 
 def reset_state() -> None:
-    """Forget the cached model and set points, and close the connection."""
+    """Forget the cached model and close the connection."""
     global _model
     invalidate_connection()
     _model = None
-    _last_voltage.clear()
-    _last_current.clear()
 
 
 def check_channel(channel: int) -> None:
@@ -111,27 +107,47 @@ def get_port() -> int:
     return int(os.environ.get("PSU_PORT", "5025"))
 
 
-def _limit(env: str, model_max: float) -> float:
-    """Env-var limit if set, else the model maximum; never above the model maximum."""
+def _config_limit(env: str, default: float) -> float:
     raw = os.environ.get(env)
-    value = float(raw) if raw else model_max
-    return min(value, model_max)
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        raise ValueError(f"{env} must be a finite nonnegative number") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{env} must be a finite nonnegative number")
+    return value
+
+
+def validate_safety_config() -> None:
+    _config_limit("PSU_MAX_VOLTAGE", DEFAULT_MAX_VOLTAGE)
+    _config_limit("PSU_MAX_CURRENT", DEFAULT_MAX_CURRENT)
+    get_max_step_voltage()
+    get_max_step_current()
+    get_board_input()
 
 
 def get_max_voltage() -> float:
-    return _limit("PSU_MAX_VOLTAGE", get_model().max_voltage)
+    maximum = get_model().max_voltage
+    board = get_board_input()
+    return min(
+        maximum, _config_limit("PSU_MAX_VOLTAGE", maximum), board.max_voltage if board else maximum
+    )
 
 
 def get_max_current() -> float:
-    return _limit("PSU_MAX_CURRENT", get_model().max_current)
+    maximum = get_model().max_current
+    board = get_board_input()
+    return min(
+        maximum, _config_limit("PSU_MAX_CURRENT", maximum), board.max_current if board else maximum
+    )
 
 
 def get_max_step_voltage() -> float:
-    return float(os.environ.get("PSU_MAX_STEP_VOLTAGE", str(DEFAULT_MAX_STEP_VOLTAGE)))
+    return _config_limit("PSU_MAX_STEP_VOLTAGE", DEFAULT_MAX_STEP_VOLTAGE)
 
 
 def get_max_step_current() -> float:
-    return float(os.environ.get("PSU_MAX_STEP_CURRENT", str(DEFAULT_MAX_STEP_CURRENT)))
+    return _config_limit("PSU_MAX_STEP_CURRENT", DEFAULT_MAX_STEP_CURRENT)
 
 
 # --- Transport ---
@@ -141,9 +157,7 @@ def get_connection() -> socket.socket:
     """Return cached TCP connection, opening it if needed."""
     global _sock
     if _sock is None:
-        _sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        _sock.settimeout(10.0)
-        _sock.connect((get_ip(), get_port()))
+        _sock = socket.create_connection((get_ip(), get_port()), timeout=10.0)
     return _sock
 
 
@@ -183,79 +197,60 @@ def query(command: str) -> str:
 def _query_float(command: str) -> float:
     response = query(command)
     try:
-        return float(response)
+        value = float(response)
     except ValueError:
         raise PSUError(f"Unexpected response to {command!r}: {response!r}") from None
+    if not math.isfinite(value):
+        raise PSUError(f"Nonfinite response to {command!r}: {response!r}")
+    return value
 
 
 # --- Safety Layer ---
 
 
-def _seed_setpoints(channel: int) -> None:
-    """Read the PSU's actual set points once, so step checks cover the first change."""
-    if channel not in _last_voltage:
-        _last_voltage[channel] = _query_float(f"CH{channel}:VOLTage?")
-    if channel not in _last_current:
-        _last_current[channel] = _query_float(f"CH{channel}:CURRent?")
-
-
-def check_voltage(channel: int, voltage: float) -> None:
-    """Validate voltage against safety limits."""
-    max_v = get_max_voltage()
-    if voltage < 0:
-        raise SafetyError(f"Voltage cannot be negative: {voltage}V")
-    if voltage > max_v:
+def _setpoint_step(
+    channel: int, command: str, value: float, maximum: float, max_step: float, unit: str
+) -> float:
+    """Validate, write and read back a setpoint at the PSU's 1 mV / 1 mA resolution."""
+    if not math.isfinite(value) or value < 0:
+        raise SafetyError(f"Setpoint must be finite and nonnegative: {value}{unit}")
+    if value > maximum:
+        raise SafetyError(f"Setpoint {value}{unit} exceeds safety limit {maximum}{unit}")
+    # Validate the wire value as well, so rounding cannot overshoot a configured limit.
+    wire_value = f"{value:.3f}"
+    requested = float(wire_value)
+    if requested > maximum:
         raise SafetyError(
-            f"Voltage {voltage}V exceeds safety limit {max_v}V (set PSU_MAX_VOLTAGE to override)"
+            f"Rounded setpoint {wire_value}{unit} exceeds safety limit {maximum}{unit}"
         )
-    max_step = get_max_step_voltage()
-    if channel in _last_voltage:
-        step = abs(voltage - _last_voltage[channel])
-        if step > max_step:
-            raise SafetyError(
-                f"Voltage step {step:.2f}V exceeds max step {max_step}V "
-                f"(set PSU_MAX_STEP_VOLTAGE to override). "
-                f"Current: {_last_voltage[channel]}V, requested: {voltage}V"
-            )
-
-
-def check_current(channel: int, current: float) -> None:
-    """Validate current against safety limits."""
-    max_i = get_max_current()
-    if current < 0:
-        raise SafetyError(f"Current cannot be negative: {current}A")
-    if current > max_i:
+    previous = _query_float(f"{command}?")
+    step = abs(requested - previous)
+    if step > max_step and not math.isclose(step, max_step, rel_tol=0, abs_tol=1e-12):
         raise SafetyError(
-            f"Current {current}A exceeds safety limit {max_i}A (set PSU_MAX_CURRENT to override)"
+            f"Setpoint step {step:.3f}{unit} exceeds max step {max_step}{unit} "
+            f"(actual {previous}{unit}, requested {wire_value}{unit})"
         )
-    max_step = get_max_step_current()
-    if channel in _last_current:
-        step = abs(current - _last_current[channel])
-        if step > max_step:
-            raise SafetyError(
-                f"Current step {step:.2f}A exceeds max step {max_step}A "
-                f"(set PSU_MAX_STEP_CURRENT to override). "
-                f"Current: {_last_current[channel]}A, requested: {current}A"
-            )
+    send(f"{command} {wire_value}")
+    actual = _query_float(f"{command}?")
+    if not 0 <= actual <= maximum:
+        output_off(channel)
+        raise SafetyError(f"Readback {actual}{unit} outside limits; output confirmed off")
+    if not math.isclose(actual, requested, rel_tol=0, abs_tol=1e-6):
+        raise PSUError(f"Setpoint readback {actual}{unit} differs from {wire_value}{unit}")
+    return actual
 
 
 def read_setpoints(channel: int) -> dict:
-    """Read the set points from the PSU and check them against the safety limits.
-
-    Also refreshes the step-check tracking, since the set points may have been
-    changed on the front panel or by a preset recall.
-    """
+    """Read the PSU setpoints and check both against the active safety limits."""
     check_channel(channel)
     voltage = _query_float(f"CH{channel}:VOLTage?")
     current = _query_float(f"CH{channel}:CURRent?")
-    _last_voltage[channel] = voltage
-    _last_current[channel] = current
     max_v, max_i = get_max_voltage(), get_max_current()
     violations = []
-    if voltage > max_v:
-        violations.append(f"set voltage {voltage}V exceeds safety limit {max_v}V")
-    if current > max_i:
-        violations.append(f"set current {current}A exceeds safety limit {max_i}A")
+    if not 0 <= voltage <= max_v:
+        violations.append(f"set voltage {voltage}V outside safety range 0–{max_v}V")
+    if not 0 <= current <= max_i:
+        violations.append(f"set current {current}A outside safety range 0–{max_i}A")
     return {
         "channel": channel,
         "voltage_set": voltage,
@@ -350,26 +345,48 @@ def set_output(channel: int, state: bool) -> None:
     send(f"OUTPut CH{channel},{'ON' if state else 'OFF'}")
 
 
-def all_outputs_off() -> list[int]:
-    """Switch every channel's output off. Returns the channels switched."""
-    channels = list(range(1, get_model().channels + 1))
-    for ch in channels:
-        set_output(ch, False)
+def _confirmed_outputs() -> dict:
+    channels = status().get("channels", {})
+    if any(
+        channels.get(ch, {}).get("output") not in (True, False)
+        for ch in range(1, get_model().channels + 1)
+    ):
+        raise PSUError("Could not confirm instrument output status")
     return channels
 
 
-def output_on(channel: int) -> dict:
-    """Enable the output, but only if the PSU's current set points are within limits.
+def output_off(channel: int) -> bool:
+    """Disable and verify one channel. Return whether all outputs are off."""
+    set_output(channel, False)
+    channels = _confirmed_outputs()
+    if channels[channel]["output"]:
+        raise PSUError(f"CH{channel} still reports output ON after requesting OFF")
+    return not any(channel["output"] for channel in channels.values())
 
-    The set points may have been changed on the front panel or by a preset recall,
-    so they are read back from the PSU rather than trusted from our own tracking.
-    """
+
+def all_outputs_off() -> list[int]:
+    """Switch every channel's output off and verify the result from the PSU."""
+    channels = list(range(1, get_model().channels + 1))
+    for ch in channels:
+        set_output(ch, False)
+    if any(channel["output"] for channel in _confirmed_outputs().values()):
+        raise PSUError("One or more channels still report output ON after requesting OFF")
+    return channels
+
+
+def require_safe_setpoints(channel: int) -> dict:
     setpoints = read_setpoints(channel)
     if not setpoints["within_limits"]:
         raise SafetyError(
             f"Refusing to enable CH{channel}: {'; '.join(setpoints['violations'])}. "
             "Lower the set point first."
         )
+    return setpoints
+
+
+def output_on(channel: int) -> dict:
+    """Enable an output after checking the current instrument setpoints."""
+    setpoints = require_safe_setpoints(channel)
     set_output(channel, True)
     return setpoints
 
@@ -384,13 +401,12 @@ def get_output_state(channel: int) -> bool | None:
 # --- Voltage ---
 
 
-def set_voltage(channel: int, voltage: float) -> None:
-    """Set channel voltage. Checked against safety limits."""
+def set_voltage(channel: int, voltage: float) -> float:
+    """Set the channel voltage and return the confirmed readback."""
     check_channel(channel)
-    _seed_setpoints(channel)
-    check_voltage(channel, voltage)
-    send(f"CH{channel}:VOLTage {voltage}")
-    _last_voltage[channel] = voltage
+    return _setpoint_step(
+        channel, f"CH{channel}:VOLTage", voltage, get_max_voltage(), get_max_step_voltage(), "V"
+    )
 
 
 def get_voltage_set(channel: int) -> str:
@@ -408,13 +424,12 @@ def measure_voltage(channel: int) -> str:
 # --- Current ---
 
 
-def set_current(channel: int, current: float) -> None:
-    """Set channel current limit. Checked against safety limits."""
+def set_current(channel: int, current: float) -> float:
+    """Set the channel current and return the confirmed readback."""
     check_channel(channel)
-    _seed_setpoints(channel)
-    check_current(channel, current)
-    send(f"CH{channel}:CURRent {current}")
-    _last_current[channel] = current
+    return _setpoint_step(
+        channel, f"CH{channel}:CURRent", current, get_max_current(), get_max_step_current(), "A"
+    )
 
 
 def get_current_set(channel: int) -> str:
@@ -499,10 +514,11 @@ def recall(slot: int) -> dict:
     use output_on afterwards, which refuses to enable out-of-limit set points.
     """
     _check_slot(slot)
-    channels = range(1, get_model().channels + 1)
-    for ch in channels:
-        set_output(ch, False)
+    channels = all_outputs_off()
     send(f"*RCL {slot}")
+    if any(ch["output"] for ch in _confirmed_outputs().values()):
+        all_outputs_off()
+        raise PSUError("Preset unexpectedly enabled an output; all outputs confirmed off")
     return {"slot": slot, "outputs": "off", "channels": [read_setpoints(ch) for ch in channels]}
 
 
@@ -514,7 +530,4 @@ def send_raw(command: str) -> str:
     if command.strip().endswith("?"):
         return query(command)
     send(command)
-    # A raw write may have changed set points behind our back: re-read them next time.
-    _last_voltage.clear()
-    _last_current.clear()
     return ""

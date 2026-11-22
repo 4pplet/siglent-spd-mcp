@@ -270,10 +270,10 @@ class TestSafety:
             psu.output_on(1)
         assert mock_state["ch1_output"] is False
 
-    def test_send_raw_write_resets_tracking(self, mock_server, monkeypatch):
+    def test_step_uses_front_panel_setpoint(self, mock_server, mock_state, monkeypatch):
         monkeypatch.setenv("PSU_MAX_STEP_VOLTAGE", "5")
         psu.set_voltage(1, 3.0)
-        psu.send_raw("CH1:VOLT 12")  # bypasses safety
+        mock_state["ch1_voltage"] = 12.0  # changed from the front panel
         with pytest.raises(psu.SafetyError, match="step"):
             psu.set_voltage(1, 3.0)  # 9V step from the real 12V set point
 
@@ -334,3 +334,23 @@ class TestReconnect:
         assert "Siglent" in psu.idn()
         psu.invalidate_connection()
         assert "Siglent" in psu.idn()
+
+
+def test_limits_enforce_the_selected_board_input(mock_server, tmp_path, monkeypatch):
+    profile = tmp_path / "board.yaml"
+    profile.write_text(
+        "board: test-card\npsu:\n  max_voltage: 12\n  max_current: 0.2\n"
+        "psu_bench_header:\n  max_voltage: 5.25\n  max_current: 0.5\n"
+    )
+    monkeypatch.setenv("PSU_BOARD_PROFILE", str(profile))
+    with pytest.raises(ValueError, match="explicit PSU_BOARD_INPUT"):
+        psu.validate_safety_config()
+    monkeypatch.setenv("PSU_BOARD_INPUT", "psu_bench_header")
+    monkeypatch.setenv("PSU_MAX_CURRENT", "0.4")
+    psu.validate_safety_config()
+    assert psu.get_max_voltage() == 5.25
+    assert psu.get_max_current() == 0.4
+    with pytest.raises(psu.SafetyError, match="exceeds safety limit"):
+        psu.set_voltage(1, 6)
+    with pytest.raises(psu.SafetyError, match="exceeds safety limit"):
+        psu.set_current(1, 0.5)
