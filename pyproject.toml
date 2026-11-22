@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
     "mcp[cli]>=1.10,<2",  # 1.8+ for streamable HTTP; 2.x changed the Server API
+    "PyYAML>=6.0,<7",
 ]
 
 [project.optional-dependencies]

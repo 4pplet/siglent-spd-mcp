@@ -7,9 +7,11 @@ import datetime
 import hmac
 import json
 import logging
+import math
 import os
 import sys
 import time
+from dataclasses import asdict
 
 import mcp.types as types
 from mcp.server import Server
@@ -26,15 +28,17 @@ _last_call_time: float = 0.0
 _MIN_INTERVAL = 0.1  # 100 ms — SPD1168X needs time between commands
 
 
-def _with_reconnect(fn, *args, **kwargs):
+def _with_reconnect(fn, *args, retry=True, **kwargs):
     try:
         return fn(*args, **kwargs)
     except (ConnectionError, OSError, TimeoutError):
         psu.invalidate_connection()
+        if not retry:
+            raise
         return fn(*args, **kwargs)
 
 
-async def _call(fn, *args, **kwargs):
+async def _call(fn, *args, retry=True, **kwargs):
     """Call fn with serialisation, rate limiting, and auto-reconnect.
 
     The blocking socket I/O runs in a worker thread so the event loop stays free
@@ -45,8 +49,16 @@ async def _call(fn, *args, **kwargs):
         elapsed = time.monotonic() - _last_call_time
         if elapsed < _MIN_INTERVAL:
             await asyncio.sleep(_MIN_INTERVAL - elapsed)
+        worker = asyncio.create_task(asyncio.to_thread(_with_reconnect, fn, *args,
+                                                      retry=retry, **kwargs))
         try:
-            return await asyncio.to_thread(_with_reconnect, fn, *args, **kwargs)
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Instrument I/O can continue in the worker after a client disconnects.
+            # Keep the lock until it is done, so the next operation sees consistent state.
+            with contextlib.suppress(Exception):
+                await worker
+            raise
         finally:
             _last_call_time = time.monotonic()
 
@@ -81,9 +93,13 @@ def _json(data) -> list[types.ContentBlock]:
     return _text(json.dumps(data, indent=2))
 
 
+def _send_raw_enabled() -> bool:
+    return os.environ.get("PSU_ENABLE_SEND_RAW", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @server.list_tools()
 async def list_tools() -> list[types.Tool]:
-    return [
+    tools = [
         # --- Info ---
         types.Tool(
             name="idn",
@@ -143,14 +159,17 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Enable channel output. First reads the set voltage/current back from the PSU "
                 "and refuses if they exceed the safety limits (they may have been changed on "
-                "the front panel or by a preset). Outputs switch off automatically after "
-                "PSU_AUTO_OFF_MINUTES without any tool calls (see status)."
+                "the front panel or by a preset). The first enable starts a fixed run timer. "
+                "Read-only calls and repeated enables cannot extend it."
             ),
-            inputSchema=_schema(),
+            inputSchema=_schema({"duration_seconds": {
+                "type": "number", "exclusiveMinimum": 0,
+                "description": "Optional run length, at most the server's auto-off limit.",
+            }}),
         ),
         types.Tool(
             name="output_off",
-            description="Disable channel output. Terminals go to 0V.",
+            description="Disable channel output and verify the PSU reports OFF.",
             inputSchema=_schema(),
         ),
         # --- Save/Recall ---
@@ -202,6 +221,7 @@ async def list_tools() -> list[types.Tool]:
             inputSchema=_NO_ARGS,
         ),
     ]
+    return [tool for tool in tools if tool.name != "send_raw" or _send_raw_enabled()]
 
 
 # --- Auto-off watchdog ---
@@ -217,70 +237,93 @@ def _auto_off_seconds_from_env() -> float:
         minutes = float(raw)
     except ValueError:
         raise SystemExit(f"PSU_AUTO_OFF_MINUTES must be a number, got {raw!r}") from None
-    return max(minutes, 0.0) * 60
+    if not math.isfinite(minutes) or minutes < 0 or not math.isfinite(minutes * 60):
+        raise SystemExit("PSU_AUTO_OFF_MINUTES must be a finite nonnegative number")
+    return minutes * 60
 
 
 class AutoOff:
-    """Switch all outputs off after a period without MCP activity.
+    """Enforce a fixed deadline for all outputs in one powered run."""
 
-    Protects against a session that dies, or is forgotten, with the output on. Any tool
-    call counts as activity. It fires once per idle period; new activity re-arms it.
-    """
-
-    def __init__(self, timeout_s: float):
+    def __init__(self, timeout_s: float, *, shutdown_on_start: bool = False):
         self.timeout_s = timeout_s
-        self.last_activity = time.monotonic()
+        self.startup_pending = shutdown_on_start and self.enabled
+        self.deadline = time.monotonic() if self.startup_pending else None
+        self.run_active = False
         self.tripped = False
-        self.last_fired: str | None = None  # ISO timestamp, survives re-arming
+        self.last_fired: str | None = None
 
     @property
     def enabled(self) -> bool:
         return self.timeout_s > 0
 
-    def touch(self) -> None:
-        self.last_activity = time.monotonic()
+    def start(self, duration: float | None = None) -> None:
+        if duration is not None and (
+            not math.isfinite(duration) or not 0 < duration <= self.timeout_s
+        ):
+            raise SafetyError(f"Run duration must be positive and at most {self.timeout_s:g}s")
+        if self.seconds_left() == 0:
+            raise SafetyError("The previous deadline expired; confirm outputs off before enabling")
+        if self.run_active or not self.enabled:
+            return
+        self.deadline = time.monotonic() + (self.timeout_s if duration is None else duration)
+        self.run_active = True
         self.tripped = False
 
+    def finish(self) -> None:
+        self.deadline = None
+        self.run_active = False
+        self.startup_pending = False
+
     def seconds_left(self) -> float | None:
-        if not self.enabled or self.tripped:
+        if self.deadline is None:
             return None
-        return max(0.0, self.timeout_s - (time.monotonic() - self.last_activity))
+        return max(0.0, self.deadline - time.monotonic())
 
     def info(self) -> dict:
         left = self.seconds_left()
         return {
             "enabled": self.enabled,
             "timeout_minutes": round(self.timeout_s / 60, 2),
-            "seconds_until_off": None if left is None else round(left),
+            "seconds_until_off": None if left is None else math.ceil(left),
+            "run_active": self.run_active,
+            "startup_pending": self.startup_pending,
             "tripped": self.tripped,
             "last_fired": self.last_fired,
         }
 
-    async def check(self) -> bool:
-        """Switch outputs off if the idle timeout has passed. Returns True if it fired."""
-        if self.seconds_left() != 0.0:
+    def _expire(self) -> bool:
+        # Recheck under the same instrument lock as output on/off. A queued check
+        # must not turn off a new run started after a confirmed manual shutoff.
+        if self.seconds_left() != 0:
             return False
-        channels = await _call(psu.all_outputs_off)
-        self.tripped = True
-        self.last_fired = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-        log.warning(
-            "Auto-off: no MCP activity for %g min, switched output(s) %s off",
-            round(self.timeout_s / 60, 2),
-            channels,
-        )
+        startup = self.startup_pending
+        channels = psu.all_outputs_off()
+        self.finish()
+        if startup:
+            log.info("Auto-off: startup check confirmed output(s) %s off", channels)
+        else:
+            self.tripped = True
+            self.last_fired = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+            log.warning("Auto-off: deadline expired, confirmed output(s) %s off", channels)
         return True
+
+    async def check(self) -> bool:
+        if self.seconds_left() != 0:
+            return False
+        return await _call(self._expire)
 
     async def run(self) -> None:
         """Background loop. Errors (e.g. PSU unreachable) are logged and retried."""
         if not self.enabled:
             return
-        interval = min(5.0, max(self.timeout_s / 4, 0.05))
+        interval = min(1.0, max(self.timeout_s / 4, 0.05))
         while True:
-            await asyncio.sleep(interval)
             try:
                 await self.check()
             except Exception as e:  # keep the watchdog alive whatever happens
                 log.error("Auto-off check failed, will retry: %s", e)
+            await asyncio.sleep(interval)
 
 
 auto_off = AutoOff(DEFAULT_AUTO_OFF_MINUTES * 60)
@@ -289,7 +332,7 @@ auto_off = AutoOff(DEFAULT_AUTO_OFF_MINUTES * 60)
 def configure_auto_off() -> AutoOff:
     """Create the watchdog from PSU_AUTO_OFF_MINUTES."""
     global auto_off
-    auto_off = AutoOff(_auto_off_seconds_from_env())
+    auto_off = AutoOff(_auto_off_seconds_from_env(), shutdown_on_start=True)
     return auto_off
 
 
@@ -306,6 +349,7 @@ async def _auto_off_running():
 
 def _status_info() -> dict:
     model = psu.get_model()
+    board = psu.get_board_input()
     return {
         "model": model.name,
         "channels": model.channels,
@@ -319,24 +363,55 @@ def _status_info() -> dict:
             "model_max_voltage": model.max_voltage,
             "model_max_current": model.max_current,
         },
+        "board_input": asdict(board) if board else None,
         "auto_off": auto_off.info(),
     }
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+async def call_tool(name: str, arguments: dict) -> types.CallToolResult:
     return await _dispatch_safe(name, arguments)
 
 
-async def _dispatch_safe(name: str, arguments: dict) -> list[types.ContentBlock]:
+async def _dispatch_safe(name: str, arguments: dict) -> types.CallToolResult:
     """Run a tool, turning safety and PSU errors into text the model can read."""
-    auto_off.touch()
     try:
-        return await _dispatch(name, arguments)
+        return types.CallToolResult(content=await _dispatch(name, arguments))
     except SafetyError as e:
-        return _text(f"SAFETY BLOCK: {e}")
+        return types.CallToolResult(content=_text(f"SAFETY BLOCK: {e}"), isError=True)
     except PSUError as e:
-        return _text(f"ERROR: {e}")
+        return types.CallToolResult(content=_text(f"ERROR: {e}"), isError=True)
+
+
+def _start_output(channel: int, duration: float | None) -> dict:
+    psu.require_safe_setpoints(channel)
+    auto_off.start(duration)
+    try:
+        psu.set_output(channel, True)
+        reading = psu.measure_all(channel)
+        if reading["output"] is not True:
+            raise PSUError(f"CH{channel} did not report output ON")
+        if auto_off._expire():
+            raise SafetyError("Run deadline expired before output ON could be confirmed")
+        return reading
+    except Exception:
+        psu.invalidate_connection()
+        try:
+            _stop_output(channel)
+        except (PSUError, OSError):
+            log.exception("Could not confirm CH%s off after a failed enable", channel)
+        raise
+
+
+def _stop_output(channel: int) -> None:
+    if psu.output_off(channel):
+        auto_off.finish()
+
+
+def _recall_preset(slot: int) -> dict:
+    result = psu.recall(slot)
+    auto_off.finish()
+    return result
 
 
 async def _dispatch(name: str, arguments: dict) -> list[types.ContentBlock]:
@@ -358,20 +433,19 @@ async def _dispatch(name: str, arguments: dict) -> list[types.ContentBlock]:
 
     # --- Output Control ---
     if name == "set_voltage":
-        await _call(psu.set_voltage, ch, arguments["voltage"])
-        return _text(f"CH{ch} voltage set to {arguments['voltage']}V")
+        actual = await _call(psu.set_voltage, ch, arguments["voltage"])
+        return _text(f"CH{ch} voltage set to {actual}V")
 
     if name == "set_current":
-        await _call(psu.set_current, ch, arguments["current"])
-        return _text(f"CH{ch} current limit set to {arguments['current']}A")
+        actual = await _call(psu.set_current, ch, arguments["current"])
+        return _text(f"CH{ch} current limit set to {actual}A")
 
     if name == "output_on":
-        await _call(psu.output_on, ch)
-        data = await _call(psu.measure_all, ch)
+        data = await _call(_start_output, ch, arguments.get("duration_seconds"), retry=False)
         return _text(f"CH{ch} output ON\n{json.dumps(data, indent=2)}")
 
     if name == "output_off":
-        await _call(psu.set_output, ch, False)
+        await _call(_stop_output, ch)
         return _text(f"CH{ch} output OFF")
 
     # --- Save/Recall ---
@@ -380,10 +454,12 @@ async def _dispatch(name: str, arguments: dict) -> list[types.ContentBlock]:
         return _text(f"Settings saved to slot {arguments['slot']}")
 
     if name == "recall_preset":
-        return _json(await _call(psu.recall, arguments["slot"]))
+        return _json(await _call(_recall_preset, arguments["slot"], retry=False))
 
     # --- Utility ---
     if name == "send_raw":
+        if not _send_raw_enabled():
+            raise SafetyError("send_raw is disabled; set PSU_ENABLE_SEND_RAW=1 to enable it")
         response = await _call(psu.send_raw, arguments["command"])
         return _text(response or "(no response)")
 
@@ -541,6 +617,10 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     # stderr only: in stdio mode, stdout carries the MCP protocol.
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    try:
+        psu.validate_safety_config()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     configure_auto_off()
     if args.transport == "stdio":
         asyncio.run(_run_stdio())

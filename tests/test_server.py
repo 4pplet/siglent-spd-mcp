@@ -7,7 +7,7 @@ from psu_mcp import server
 
 async def _call(name: str, arguments: dict | None = None) -> str:
     result = await server._dispatch_safe(name, arguments or {})
-    return result[0].text
+    return result.content[0].text
 
 
 async def test_status_reports_model_and_limits(mock_server):
@@ -53,3 +53,18 @@ async def test_recall_preset_json(mock_server):
     await _call("save_preset", {"slot": 1})
     data = json.loads(await _call("recall_preset", {"slot": 1}))
     assert data["outputs"] == "off"
+
+
+async def test_raw_scpi_is_opt_in(monkeypatch):
+    monkeypatch.delenv("PSU_ENABLE_SEND_RAW", raising=False)
+    assert "send_raw" not in {tool.name for tool in await server.list_tools()}
+    reply = await _call("send_raw", {"command": "*IDN?"})
+    assert reply.startswith("SAFETY BLOCK:")
+
+
+async def test_off_requires_instrument_confirmation(mock_server, mock_state, monkeypatch):
+    mock_state["ch1_output"] = True
+    monkeypatch.setattr(server.psu, "set_output", lambda channel, state: None)
+    result = await server._dispatch_safe("output_off", {})
+    assert result.isError
+    assert "still reports output ON" in result.content[0].text
