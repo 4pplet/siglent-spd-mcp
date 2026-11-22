@@ -33,8 +33,12 @@ def _read_profile(path: str, selection: str) -> BoardInput:
     section = data.get(selection)
     if not isinstance(section, dict):
         raise ValueError(f"profile has no power input named {selection!r}")
-    return BoardInput(data["board"], selection, _limit(section, "max_voltage", selection),
-                      _limit(section, "max_current", selection))
+    return BoardInput(
+        data["board"],
+        selection,
+        _limit(section, "max_voltage", selection),
+        _limit(section, "max_current", selection),
+    )
 
 
 def get_board_input() -> BoardInput | None:

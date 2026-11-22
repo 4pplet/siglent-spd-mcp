@@ -338,8 +338,10 @@ class TestReconnect:
 
 def test_limits_enforce_the_selected_board_input(mock_server, tmp_path, monkeypatch):
     profile = tmp_path / "board.yaml"
-    profile.write_text("board: test-card\npsu:\n  max_voltage: 12\n  max_current: 0.2\n"
-                       "psu_bench_header:\n  max_voltage: 5.25\n  max_current: 0.5\n")
+    profile.write_text(
+        "board: test-card\npsu:\n  max_voltage: 12\n  max_current: 0.2\n"
+        "psu_bench_header:\n  max_voltage: 5.25\n  max_current: 0.5\n"
+    )
     monkeypatch.setenv("PSU_BOARD_PROFILE", str(profile))
     with pytest.raises(ValueError, match="explicit PSU_BOARD_INPUT"):
         psu.validate_safety_config()

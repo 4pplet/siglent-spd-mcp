@@ -49,8 +49,9 @@ async def _call(fn, *args, retry=True, **kwargs):
         elapsed = time.monotonic() - _last_call_time
         if elapsed < _MIN_INTERVAL:
             await asyncio.sleep(_MIN_INTERVAL - elapsed)
-        worker = asyncio.create_task(asyncio.to_thread(_with_reconnect, fn, *args,
-                                                      retry=retry, **kwargs))
+        worker = asyncio.create_task(
+            asyncio.to_thread(_with_reconnect, fn, *args, retry=retry, **kwargs)
+        )
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -162,10 +163,15 @@ async def list_tools() -> list[types.Tool]:
                 "the front panel or by a preset). The first enable starts a fixed run timer. "
                 "Read-only calls and repeated enables cannot extend it."
             ),
-            inputSchema=_schema({"duration_seconds": {
-                "type": "number", "exclusiveMinimum": 0,
-                "description": "Optional run length, at most the server's auto-off limit.",
-            }}),
+            inputSchema=_schema(
+                {
+                    "duration_seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Optional run length, at most the server's auto-off limit.",
+                    }
+                }
+            ),
         ),
         types.Tool(
             name="output_off",

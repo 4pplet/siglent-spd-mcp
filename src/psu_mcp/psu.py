@@ -129,15 +129,17 @@ def validate_safety_config() -> None:
 def get_max_voltage() -> float:
     maximum = get_model().max_voltage
     board = get_board_input()
-    return min(maximum, _config_limit("PSU_MAX_VOLTAGE", maximum),
-               board.max_voltage if board else maximum)
+    return min(
+        maximum, _config_limit("PSU_MAX_VOLTAGE", maximum), board.max_voltage if board else maximum
+    )
 
 
 def get_max_current() -> float:
     maximum = get_model().max_current
     board = get_board_input()
-    return min(maximum, _config_limit("PSU_MAX_CURRENT", maximum),
-               board.max_current if board else maximum)
+    return min(
+        maximum, _config_limit("PSU_MAX_CURRENT", maximum), board.max_current if board else maximum
+    )
 
 
 def get_max_step_voltage() -> float:
@@ -345,8 +347,10 @@ def set_output(channel: int, state: bool) -> None:
 
 def _confirmed_outputs() -> dict:
     channels = status().get("channels", {})
-    if any(channels.get(ch, {}).get("output") not in (True, False)
-           for ch in range(1, get_model().channels + 1)):
+    if any(
+        channels.get(ch, {}).get("output") not in (True, False)
+        for ch in range(1, get_model().channels + 1)
+    ):
         raise PSUError("Could not confirm instrument output status")
     return channels
 
@@ -400,8 +404,9 @@ def get_output_state(channel: int) -> bool | None:
 def set_voltage(channel: int, voltage: float) -> float:
     """Set the channel voltage and return the confirmed readback."""
     check_channel(channel)
-    return _setpoint_step(channel, f"CH{channel}:VOLTage", voltage,
-                          get_max_voltage(), get_max_step_voltage(), "V")
+    return _setpoint_step(
+        channel, f"CH{channel}:VOLTage", voltage, get_max_voltage(), get_max_step_voltage(), "V"
+    )
 
 
 def get_voltage_set(channel: int) -> str:
@@ -422,8 +427,9 @@ def measure_voltage(channel: int) -> str:
 def set_current(channel: int, current: float) -> float:
     """Set the channel current and return the confirmed readback."""
     check_channel(channel)
-    return _setpoint_step(channel, f"CH{channel}:CURRent", current,
-                          get_max_current(), get_max_step_current(), "A")
+    return _setpoint_step(
+        channel, f"CH{channel}:CURRent", current, get_max_current(), get_max_step_current(), "A"
+    )
 
 
 def get_current_set(channel: int) -> str:
