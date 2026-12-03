@@ -2,7 +2,7 @@
 
 import pytest
 
-from psu_mcp import psu
+from siglent_spd_mcp import psu
 
 
 class TestIdentification:

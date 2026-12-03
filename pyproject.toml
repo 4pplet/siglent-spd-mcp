@@ -3,11 +3,20 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "psu-mcp"
-version = "0.1.0"
+name = "siglent-spd-mcp"
+version = "0.2.0"
 description = "MCP server for Siglent SPD-series programmable power supplies, with a safety layer"
 requires-python = ">=3.11"
 license = "MIT"
+readme = "README.md"
+keywords = ["mcp", "siglent", "spd1168x", "spd3303x", "power-supply", "scpi", "test-equipment"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Hardware",
+]
 dependencies = [
     "mcp[cli]>=1.10,<2",  # 1.8+ for streamable HTTP; 2.x changed the Server API
     "PyYAML>=6.0,<7",
@@ -20,11 +29,17 @@ dev = [
     "ruff>=0.8",
 ]
 
+[project.urls]
+Repository = "https://github.com/4pplet/siglent-spd-mcp"
+Issues = "https://github.com/4pplet/siglent-spd-mcp/issues"
+Changelog = "https://github.com/4pplet/siglent-spd-mcp/blob/main/CHANGELOG.md"
+
 [project.scripts]
-psu-mcp = "psu_mcp.server:main"
+siglent-spd-mcp = "siglent_spd_mcp.server:main"
+psu-mcp = "siglent_spd_mcp.server:main"   # the name before 0.2.0, kept so existing setups run
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/psu_mcp"]
+packages = ["src/siglent_spd_mcp"]
 
 [tool.ruff]
 target-version = "py311"

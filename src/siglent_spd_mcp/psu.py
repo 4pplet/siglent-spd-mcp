@@ -12,7 +12,7 @@ import socket
 import time
 from dataclasses import dataclass
 
-from psu_mcp.profile import get_board_input
+from siglent_spd_mcp.profile import get_board_input
 
 # Module-level cached connection
 _sock: socket.socket | None = None

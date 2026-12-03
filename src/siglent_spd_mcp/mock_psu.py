@@ -1,6 +1,6 @@
 """Mock PSU TCP server for local testing without hardware.
 
-Run standalone:  python -m psu_mcp.mock_psu [port] [model]
+Run standalone:  python -m siglent_spd_mcp.mock_psu [port] [model]
 Simulates a Siglent SPD1168X (1 channel) by default, or an SPD3303X (2 channels).
 ``SYSTem:STATus?`` returns a hex bit field like the real supplies.
 """

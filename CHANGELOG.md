@@ -2,8 +2,15 @@
 
 Changes that a user of the server would notice. Dates are when the change was merged.
 
-## Unreleased
+## 0.2.0 (2026-12-03)
 
+First public release.
+
+- **Renamed from `psu-mcp` to `siglent-spd-mcp`** (repository, package and command; the
+  Python module is `siglent_spd_mcp`). The `psu-mcp` command is kept as an alias, and the
+  `PSU_*` settings are unchanged, so existing setups keep working.
+- README: what has been tested on hardware and what has not.
+- NOTICE.md, CONTRIBUTING.md, SECURITY.md; `uv.lock` tracked (#7).
 - README: using the server and the supply by hand, without an MCP client (#6, 2026-12-03).
   The `.env` note is corrected: the server does not read the file itself.
 - Fixed run limits and verified instrument state (#5, 2026-11-22): limits from a board
