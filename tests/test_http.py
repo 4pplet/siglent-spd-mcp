@@ -12,7 +12,7 @@ import uvicorn
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from psu_mcp import server
+from siglent_spd_mcp import server
 
 TOKEN = "test-token"
 

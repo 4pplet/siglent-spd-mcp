@@ -1,8 +1,8 @@
 # Notice
 
-psu-mcp is licensed under the MIT License, Copyright (c) 2026 4pplet (see [LICENSE](LICENSE)).
+siglent-spd-mcp is licensed under the MIT License, Copyright (c) 2026 4pplet (see [LICENSE](LICENSE)).
 
-Parts of `src/psu_mcp/server.py` were taken from
+Parts of `src/siglent_spd_mcp/server.py` were taken from
 [rigol-mcp](https://github.com/erebusnz/rigol-mcp) when this project was started: the stdio
 start-up, the tool registration and dispatch structure, and the wrapper that keeps a minimum
 gap between instrument calls. rigol-mcp is distributed under the following licence:

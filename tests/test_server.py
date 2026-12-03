@@ -2,7 +2,7 @@
 
 import json
 
-from psu_mcp import server
+from siglent_spd_mcp import server
 
 
 async def _call(name: str, arguments: dict | None = None) -> str:

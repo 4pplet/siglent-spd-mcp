@@ -1,4 +1,4 @@
-"""Shared fixtures for psu-mcp tests."""
+"""Shared fixtures for the siglent-spd-mcp tests."""
 
 import asyncio
 import socket
@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from psu_mcp import mock_psu, psu
+from siglent_spd_mcp import mock_psu, psu
 
 
 def _free_port() -> int:

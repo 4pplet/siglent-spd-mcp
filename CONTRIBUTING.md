@@ -16,7 +16,7 @@ uv run ruff check src/ tests/
 uv run ruff format --check src/ tests/
 ```
 
-The tests need no hardware: they run against the mock supply in `src/psu_mcp/mock_psu.py`.
+The tests need no hardware: they run against the mock supply in `src/siglent_spd_mcp/mock_psu.py`.
 To try the server by hand against the mock, see "Local Testing Without Hardware" and "By
 hand, without an MCP client" in the README.
 

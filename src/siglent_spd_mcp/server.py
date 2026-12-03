@@ -18,10 +18,10 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
-from psu_mcp import psu
-from psu_mcp.psu import PSUError, SafetyError
+from siglent_spd_mcp import psu
+from siglent_spd_mcp.psu import PSUError, SafetyError
 
-server = Server("psu-mcp")
+server = Server("siglent-spd-mcp")
 
 _psu_lock = asyncio.Lock()
 _last_call_time: float = 0.0
@@ -232,7 +232,7 @@ async def list_tools() -> list[types.Tool]:
 
 # --- Auto-off watchdog ---
 
-log = logging.getLogger("psu_mcp")
+log = logging.getLogger("siglent_spd_mcp")
 
 DEFAULT_AUTO_OFF_MINUTES = 30.0
 
@@ -596,7 +596,7 @@ def check_http_exposure(host: str, token: str | None, allow_no_auth: bool) -> No
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     env = os.environ
-    parser = argparse.ArgumentParser(prog="psu-mcp", description=__doc__)
+    parser = argparse.ArgumentParser(prog="siglent-spd-mcp", description=__doc__)
     parser.add_argument(
         "--transport",
         choices=["stdio", "http"],

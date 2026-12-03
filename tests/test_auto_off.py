@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from psu_mcp import psu, server
+from siglent_spd_mcp import psu, server
 
 
 @pytest.fixture()

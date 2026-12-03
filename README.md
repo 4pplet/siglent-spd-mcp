@@ -1,8 +1,9 @@
-# psu-mcp
+# siglent-spd-mcp
 
-[![CI](https://github.com/4pplet/psu-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/4pplet/psu-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/4pplet/siglent-spd-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/4pplet/siglent-spd-mcp/actions/workflows/ci.yml)
 
-MCP server for controlling **Siglent SPD-series programmable power supplies** over LAN. Exposes the PSU as tools that Claude (or any MCP client) can call to set voltage/current, enable outputs, and take measurements — entirely through natural language.
+MCP server for controlling **Siglent SPD-series programmable power supplies** over LAN
+(called `psu-mcp` before version 0.2.0; that command still works). Exposes the PSU as tools that Claude (or any MCP client) can call to set voltage/current, enable outputs, and take measurements — entirely through natural language.
 
 Includes a **safety layer** that prevents accidental overvoltage or overcurrent.
 
@@ -34,16 +35,16 @@ The PSU must be connected to your **local network via Ethernet**. SCPI over TCP 
 **With uv (recommended):**
 
 ```bash
-git clone https://github.com/4pplet/psu-mcp
-cd psu-mcp
+git clone https://github.com/4pplet/siglent-spd-mcp
+cd siglent-spd-mcp
 uv sync
 ```
 
 **With pip:**
 
 ```bash
-git clone https://github.com/4pplet/psu-mcp
-cd psu-mcp
+git clone https://github.com/4pplet/siglent-spd-mcp
+cd siglent-spd-mcp
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -59,7 +60,7 @@ Or keep the settings in a file and let `uv` load it (the server itself does not 
 
 ```bash
 printf 'PSU_IP=192.168.1.200\n' > .env
-uv run --env-file .env psu-mcp
+uv run --env-file .env siglent-spd-mcp
 ```
 
 | Variable | Default | Description |
@@ -84,8 +85,8 @@ Add to your `.mcp.json`:
   "mcpServers": {
     "psu": {
       "command": "uv",
-      "args": ["run", "psu-mcp"],
-      "cwd": "/path/to/psu-mcp",
+      "args": ["run", "siglent-spd-mcp"],
+      "cwd": "/path/to/siglent-spd-mcp",
       "env": {
         "PSU_IP": "192.168.1.200",
         "PSU_MAX_VOLTAGE": "12",
@@ -104,7 +105,7 @@ run as a long-lived service on the lab network, serving **streamable HTTP** at `
 ```bash
 export PSU_IP=192.168.1.200
 export PSU_MCP_TOKEN="$(openssl rand -hex 32)"
-uv run psu-mcp --transport http --host 0.0.0.0 --port 8000
+uv run siglent-spd-mcp --transport http --host 0.0.0.0 --port 8000
 ```
 
 | Variable | Flag | Default | Description |
@@ -143,7 +144,7 @@ sessions never interleave.
 ## By hand, without an MCP client
 
 Everything here works from a terminal. To try it without a supply, start the mock first
-(`uv run python -m psu_mcp.mock_psu`, then `PSU_IP=127.0.0.1`).
+(`uv run python -m siglent_spd_mcp.mock_psu`, then `PSU_IP=127.0.0.1`).
 
 ### 1. Check that the supply answers
 
@@ -164,7 +165,7 @@ Start it over HTTP on this machine, with a token:
 ```bash
 export PSU_IP=192.168.1.200
 export PSU_MCP_TOKEN="$(openssl rand -hex 32)"
-uv run psu-mcp --transport http --port 8000
+uv run siglent-spd-mcp --transport http --port 8000
 ```
 
 In a second terminal (same `PSU_MCP_TOKEN`), open a session and call a tool with `curl`:
@@ -238,7 +239,7 @@ then have to do yourself:
 ### 4. Remove it
 
 Stop the server (Ctrl-C, or stop the service that runs it), remove it from the MCP client
-(`claude mcp remove psu`, or delete its entry in `.mcp.json`) and delete the `psu-mcp`
+(`claude mcp remove psu`, or delete its entry in `.mcp.json`) and delete the `siglent-spd-mcp`
 folder; the Python environment lives inside it (`.venv`). Nothing else is installed. The
 supply keeps no trace of the server apart from its last setpoints.
 
@@ -268,8 +269,23 @@ when changing boards or power inputs. `status` shows the selected input and effe
 
 `SYSTem:STATus?` returns a hex bit field. It's decoded into output on/off and CV/CC mode per
 channel (plus 2-/4-wire sense on the SPD1000X series), following the bit layout in Siglent's
-programming guides. **The bit layout has not been verified on hardware yet**; the raw value is
-always included.
+programming guides. The raw value is always included.
+
+## What has been tested on hardware
+
+On a **Siglent SPD1168X**, firmware 2.1.2.12R2, over LAN:
+
+| Tested | Result |
+|---|---|
+| Identity, status, setpoints and measurements | Pass |
+| Output on at 1.0 V with a 50 mA limit, no load | Measured 1.001 V |
+| Output on / off as decoded from the status bits | Matches the instrument |
+| Run deadline: the watchdog switches the output off and confirms it | Off 3.58 s after a 3 s run |
+| Shutdown confirmed at start-up; setpoints restored after a run | Pass |
+
+**Not tested on hardware:** the CC bit of the status field with the supply in constant
+current (no load was connected), 4-wire sense, presets, and every model other than the
+SPD1168X. Everything else is tested against the mock supply only.
 
 ## Tools
 
@@ -331,18 +347,18 @@ always included.
 
 ```bash
 # Run the mock PSU server
-python -m psu_mcp.mock_psu
+python -m siglent_spd_mcp.mock_psu
 
 # In another terminal
 export PSU_IP=127.0.0.1
-psu-mcp
+siglent-spd-mcp
 ```
 
 ## Development
 
 ```bash
 uv sync --extra dev    # or: pip install -e ".[dev]"
-uv run pytest -v       # 35+ tests
+uv run pytest -v       # runs against the mock supply, no hardware needed
 uv run ruff check src/ tests/
 uv run ruff format --check src/ tests/
 ```
@@ -352,9 +368,9 @@ uv run ruff format --check src/ tests/
 ```
 Claude / MCP client
         |  MCP protocol (stdio, or streamable HTTP at /mcp)
-psu_mcp.server        <- tool definitions + safety checks
+siglent_spd_mcp.server        <- tool definitions + safety checks
         |  Python function calls
-psu_mcp.psu           <- TCP socket, SCPI helpers, safety layer
+siglent_spd_mcp.psu           <- TCP socket, SCPI helpers, safety layer
         |  SCPI over TCP/IP (port 5025)
 Power Supply          <- 192.168.x.x
 ```
