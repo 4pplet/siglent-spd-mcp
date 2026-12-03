@@ -53,10 +53,11 @@ pip install -e .
 export PSU_IP=192.168.1.200
 ```
 
-Or create a `.env` file:
+Or keep the settings in a file and let `uv` load it (the server itself does not read `.env`):
 
-```
-PSU_IP=192.168.1.200
+```bash
+printf 'PSU_IP=192.168.1.200\n' > .env
+uv run --env-file .env psu-mcp
 ```
 
 | Variable | Default | Description |
@@ -136,6 +137,108 @@ claude mcp add --transport http psu http://labpi:8000/mcp \
 
 Several clients can connect at once. PSU access is serialised, so commands from different
 sessions never interleave.
+
+## By hand, without an MCP client
+
+Everything here works from a terminal. To try it without a supply, start the mock first
+(`uv run python -m psu_mcp.mock_psu`, then `PSU_IP=127.0.0.1`).
+
+### 1. Check that the supply answers
+
+SCPI is plain text on TCP port 5025, one command per line:
+
+```bash
+printf '*IDN?\n' | nc -w 1 192.168.1.200 5025
+# Siglent Technologies,SPD1168X,<serial>,<firmware>
+```
+
+No answer: check the cable, the supply's LAN settings (front panel) and that nothing else
+holds the connection.
+
+### 2. Check that the server answers
+
+Start it over HTTP on this machine, with a token:
+
+```bash
+export PSU_IP=192.168.1.200
+export PSU_MCP_TOKEN="$(openssl rand -hex 32)"
+uv run psu-mcp --transport http --port 8000
+```
+
+In a second terminal (same `PSU_MCP_TOKEN`), open a session and call a tool with `curl`:
+
+```bash
+URL=http://127.0.0.1:8000/mcp
+H=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'
+   -H "Authorization: Bearer $PSU_MCP_TOKEN")
+
+# open a session; the server answers with an Mcp-Session-Id header
+SID=$(curl -s -D - -o /dev/null "${H[@]}" -X POST $URL -d '{"jsonrpc":"2.0","id":1,"method":"initialize",
+  "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' \
+  | awk 'tolower($1)=="mcp-session-id:"{print $2}' | tr -d '\r')
+curl -s "${H[@]}" -H "Mcp-Session-Id: $SID" -X POST $URL -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# call a tool: idn, status and measure only read
+curl -s "${H[@]}" -H "Mcp-Session-Id: $SID" -X POST $URL \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"idn","arguments":{}}}'
+# data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Siglent Technologies,SPD1168X,..."}],"isError":false}}
+```
+
+A request without the token gets `401`. Other tools take their arguments the same way, for
+example `{"name":"set_voltage","arguments":{"channel":1,"voltage":3.3}}`; `tools/list` (same
+shape as `tools/call`, no `params`) returns every tool with its arguments.
+
+### 3. Use the supply without the server
+
+From the front panel, or with SCPI directly. The commands the server itself uses:
+
+| Do | Command |
+|---|---|
+| Identify | `*IDN?` |
+| Read the set voltage / current limit | `CH1:VOLTage?` / `CH1:CURRent?` |
+| Set them | `CH1:VOLTage 3.3` / `CH1:CURRent 0.5` |
+| Output on / off | `OUTPut CH1,ON` / `OUTPut CH1,OFF` |
+| Measure | `MEASure:VOLTage?` / `MEASure:CURRent?` / `MEASure:POWEr?` |
+| Status (hex bit field: output, CV/CC) | `SYSTem:STATus?` |
+| Error queue | `SYSTem:ERRor?` |
+| Select a channel (two-channel models) | `INSTrument CH2` |
+
+```python
+import socket
+
+psu = socket.create_connection(("192.168.1.200", 5025), timeout=3)
+
+def send(cmd):
+    psu.sendall((cmd + "\n").encode())      # end each command with a newline
+
+def ask(cmd):
+    send(cmd)
+    return psu.makefile().readline().strip()
+
+print(ask("*IDN?"))
+print(ask("CH1:VOLTage?"), ask("CH1:CURRent?"))   # look before switching anything on
+```
+
+Only one program should talk to the supply at a time: stop the server (or leave its tools
+alone) while you send commands yourself.
+
+**With raw SCPI nothing checks what you send.** What the server does for its clients, and you
+then have to do yourself:
+
+- Decide the highest voltage and current the connected board tolerates, and set the current
+  limit before the voltage.
+- Read the setpoints back (`CH1:VOLTage?`, `CH1:CURRent?`) before `OUTPut CH1,ON`: the supply
+  keeps its last setpoints, which may be from another board.
+- Raise the voltage in steps when the load is unknown, and watch `MEASure:CURRent?`.
+- Confirm the output is off after `OUTPut CH1,OFF` (`SYSTem:STATus?`, or the front panel).
+- Nothing switches the output off for you: the server's run deadline does not exist here.
+
+### 4. Remove it
+
+Stop the server (Ctrl-C, or stop the service that runs it), remove it from the MCP client
+(`claude mcp remove psu`, or delete its entry in `.mcp.json`) and delete the `psu-mcp`
+folder; the Python environment lives inside it (`.venv`). Nothing else is installed. The
+supply keeps no trace of the server apart from its last setpoints.
 
 ## Safety Layer
 
