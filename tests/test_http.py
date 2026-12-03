@@ -180,7 +180,7 @@ def test_token_accepts_proxy_host(http_server):
     response = httpx.post(
         http_server,
         json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        headers={"Host": "labpi.lan", "Authorization": f"Bearer {TOKEN}", "Accept": ACCEPT},
+        headers={"Host": "bench-pi.lan", "Authorization": f"Bearer {TOKEN}", "Accept": ACCEPT},
     )
     assert response.status_code not in (401, 403, 421)
 
@@ -262,7 +262,7 @@ class TestHostCheck:
 class TestBearer:
     def test_scheme_case_insensitive(self):
         app = server.build_http_app("secret")
-        with _client(app, "labpi.lan") as client:
+        with _client(app, "bench-pi.lan") as client:
             response = client.post(
                 "/mcp", json=INIT, headers={"Accept": ACCEPT, "Authorization": "bearer secret"}
             )
@@ -270,7 +270,7 @@ class TestBearer:
 
     def test_token_alone_refused(self):
         app = server.build_http_app("secret")
-        with _client(app, "labpi.lan") as client:
+        with _client(app, "bench-pi.lan") as client:
             response = client.post(
                 "/mcp", json=INIT, headers={"Accept": ACCEPT, "Authorization": "secret"}
             )
