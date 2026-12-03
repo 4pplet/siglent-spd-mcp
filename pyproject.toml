@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "psu-mcp"
 version = "0.1.0"
-description = "MCP server for SCPI-compatible programmable power supplies (Siglent SPD, Rigol DP, etc.)"
+description = "MCP server for Siglent SPD-series programmable power supplies, with a safety layer"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [

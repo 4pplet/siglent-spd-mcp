@@ -1,5 +1,7 @@
 # psu-mcp
 
+[![CI](https://github.com/4pplet/psu-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/4pplet/psu-mcp/actions/workflows/ci.yml)
+
 MCP server for controlling **Siglent SPD-series programmable power supplies** over LAN. Exposes the PSU as tools that Claude (or any MCP client) can call to set voltage/current, enable outputs, and take measurements — entirely through natural language.
 
 Includes a **safety layer** that prevents accidental overvoltage or overcurrent.
@@ -100,7 +102,7 @@ By default the server speaks MCP over stdio and is started by the MCP client. It
 run as a long-lived service on the lab network, serving **streamable HTTP** at `/mcp`:
 
 ```bash
-export PSU_IP=192.168.88.10
+export PSU_IP=192.168.1.200
 export PSU_MCP_TOKEN="$(openssl rand -hex 32)"
 uv run psu-mcp --transport http --host 0.0.0.0 --port 8000
 ```
@@ -131,7 +133,7 @@ clients put in the URL in `--allowed-hosts`. The server prints the accepted name
 Connect Claude Code to it:
 
 ```bash
-claude mcp add --transport http psu http://labpi:8000/mcp \
+claude mcp add --transport http psu http://bench-pi.lan:8000/mcp \
   --header "Authorization: Bearer $PSU_MCP_TOKEN"
 ```
 
@@ -357,7 +359,22 @@ psu_mcp.psu           <- TCP socket, SCPI helpers, safety layer
 Power Supply          <- 192.168.x.x
 ```
 
+## Contributing, security, changes
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to report a problem, run the tests and the mock.
+- [SECURITY.md](SECURITY.md): what the server protects against and what it does not.
+- [CHANGELOG.md](CHANGELOG.md).
+
+## Acknowledgements
+
+The server skeleton (the stdio start, tool registration and the wrapper that spaces out
+instrument calls) was taken from [rigol-mcp](https://github.com/erebusnz/rigol-mcp) by Stig
+Manning, MIT licensed; see [NOTICE.md](NOTICE.md).
+
 ## Related Projects
 
-- [fluke-8840a-mcp](https://github.com/4pplet/fluke-8840a-mcp) — MCP server for Fluke 8840A/8842A multimeter
-- [rigol-mcp](https://github.com/erebusnz/rigol-mcp) — MCP server for Rigol DS1000Z and DHO oscilloscopes
+- [rigol-mcp](https://github.com/erebusnz/rigol-mcp): MCP server for Rigol DS1000Z, DHO and MHO oscilloscopes
+
+## License
+
+MIT, see [LICENSE](LICENSE).
