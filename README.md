@@ -74,6 +74,7 @@ uv run --env-file .env siglent-spd-mcp
 | `PSU_AUTO_OFF_MINUTES` | `30` | Maximum duration of a powered MCP run in minutes. `0` disables the watchdog. |
 | `PSU_BOARD_PROFILE` | (unset) | Path to a YAML board profile with a `board` name and one section per power input |
 | `PSU_BOARD_INPUT` | (unset) | Required with `PSU_BOARD_PROFILE`. Selects the exact input section, such as `psu` or `psu_bench_header`. |
+| `PSU_SAFETY_INSTRUCTIONS` | `on` | The safety rules sent to the model when a client connects. `off` leaves them out. |
 | `PSU_ENABLE_SEND_RAW` | off | Set to `1` to enable arbitrary SCPI for operator diagnostics only |
 
 ## Claude Desktop / Claude Code Setup
@@ -264,6 +265,11 @@ when changing boards or power inputs. `status` shows the selected input and effe
 - This watchdog runs on the host and needs a working connection to shut down the instrument.
 - `send_raw` is disabled by default. Enabling it gives the client unrestricted SCPI access.
 
+**Rules for the model.** When a client connects, the server also sends short safety rules: ask
+the user before `output_on`, read the limits first, raise the voltage in steps with an unknown
+load, and don't work around a refusal. They are guidance: a client may ignore them, and the
+server can't check that anyone was asked. Set `PSU_SAFETY_INSTRUCTIONS=off` to leave them out,
+for example when a script runs the supply. Everything above is enforced in code either way.
 
 ## Status decoding
 

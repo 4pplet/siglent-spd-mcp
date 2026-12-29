@@ -2,6 +2,9 @@
 
 import json
 
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+
 from siglent_spd_mcp import server
 
 
@@ -68,3 +71,56 @@ async def test_off_requires_instrument_confirmation(mock_server, mock_state, mon
     result = await server._dispatch_safe("output_off", {})
     assert result.isError
     assert "still reports output ON" in result.content[0].text
+
+
+@pytest.fixture
+def instructions(monkeypatch):
+    """Configure from the given setting; put the server back afterwards."""
+    monkeypatch.setattr(server.server, "instructions", server.server.instructions)
+
+    def configure(value: str | None):
+        if value is None:
+            monkeypatch.delenv("PSU_SAFETY_INSTRUCTIONS", raising=False)
+        else:
+            monkeypatch.setenv("PSU_SAFETY_INSTRUCTIONS", value)
+        server.configure_instructions()
+
+    return configure
+
+
+async def _received_by_client() -> str | None:
+    async with create_connected_server_and_client_session(server.server) as session:
+        return (await session.initialize()).instructions
+
+
+@pytest.mark.parametrize("value", [None, "", "on", "1", "TRUE"])
+async def test_client_gets_the_safety_rules_by_default(instructions, value):
+    instructions(value)
+    text = await _received_by_client()
+    assert "Before output_on" in text
+    assert "wait for their yes" in text
+
+
+@pytest.mark.parametrize("value", ["off", "0", "false", "No"])
+async def test_safety_rules_can_be_turned_off(instructions, value):
+    instructions(value)
+    assert await _received_by_client() is None
+
+
+def test_a_typo_does_not_turn_the_safety_rules_off(instructions):
+    with pytest.raises(SystemExit, match="must be on or off"):
+        instructions("offf")
+    assert server.server.instructions == server.SAFETY_INSTRUCTIONS
+
+
+async def test_limits_hold_with_the_safety_rules_off(instructions, mock_server, mock_state):
+    instructions("off")
+    mock_state["ch1_voltage"] = 20.0
+    assert (await _call("output_on")).startswith("SAFETY BLOCK:")
+    assert mock_state["ch1_output"] is False
+    assert "send_raw" not in {tool.name for tool in await server.list_tools()}
+
+
+def test_safety_rules_are_short_enough_to_arrive_whole():
+    # Clients may cut long instructions short.
+    assert len(server.SAFETY_INSTRUCTIONS) < 2000
