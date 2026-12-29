@@ -2,6 +2,13 @@
 
 Changes that a user of the server would notice. Dates are when the change was merged.
 
+## Unreleased
+
+- The server sends safety rules to the model when a client connects: ask the user before
+  turning the output on, read the limits first, raise the voltage in steps, don't work around a
+  refusal. `PSU_SAFETY_INSTRUCTIONS=off` leaves them out. The limits enforced in code are
+  unchanged and apply either way.
+
 ## 0.2.0 (2026-12-03)
 
 First public release.
